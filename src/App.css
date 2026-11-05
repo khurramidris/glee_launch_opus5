@@ -10358,6 +10358,7 @@ html[data-platform="macos"] .window-drag {
 /* Memory manager */
 .memory-manager {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
 }
@@ -10537,4 +10538,20 @@ html[data-platform="macos"] .window-drag {
   gap: 6px;
   font-size: 12px;
   color: var(--muted-strong);
+}
+
+.memory-toolbar > *,
+.memory-add-row > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.memory-toolbar select,
+.memory-add-row select {
+  flex: 1 1 120px;
+  width: auto;
+}
+
+.memory-group-head {
+  flex-wrap: wrap;
 }
