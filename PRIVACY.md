@@ -19,7 +19,9 @@ Hugging Face and GitHub. Like any download, these servers see your IP address
 and the file being requested. Nothing about you or your chats is sent.
 
 Every file is checked against a fingerprint (SHA-256) built into the app before
-it is used.
+it is used. On Windows computers that do not already have the Microsoft Edge
+WebView2 Runtime installed, the Windows installer uses Microsoft's Evergreen
+Bootstrapper to download and install WebView2 during setup.
 
 ## Update checks
 

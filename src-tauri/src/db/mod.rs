@@ -1489,10 +1489,29 @@ const STARTER_CHARACTERS: &[StarterCharacter] = &[
 ];
 
 fn cleanup_stale_vec_rows(
-    connection: &Connection,
+    connection: &mut Connection,
     table_name: &str,
     chat_id: &str,
 ) -> AppResult<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let orphan_chat_sql = format!(
+        "
+        SELECT DISTINCT embedding.chat_id
+        FROM {table_name} AS embedding
+        LEFT JOIN chats ON chats.id = embedding.chat_id
+        WHERE chats.id IS NULL
+        "
+    );
+    let orphan_chat_ids = {
+        let mut statement = transaction.prepare(&orphan_chat_sql)?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let delete_chat_sql = format!("DELETE FROM {table_name} WHERE chat_id = ?1");
+    for orphan_chat_id in orphan_chat_ids {
+        transaction.execute(&delete_chat_sql, [orphan_chat_id])?;
+    }
+
     let select_sql = format!(
         "
         SELECT DISTINCT embedding.message_id
@@ -1505,14 +1524,15 @@ fn cleanup_stale_vec_rows(
         "
     );
     let stale_message_ids = {
-        let mut statement = connection.prepare(&select_sql)?;
+        let mut statement = transaction.prepare(&select_sql)?;
         let rows = statement.query_map([chat_id], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let delete_sql = format!("DELETE FROM {table_name} WHERE message_id = ?1");
     for message_id in stale_message_ids {
-        connection.execute(&delete_sql, [message_id])?;
+        transaction.execute(&delete_sql, [message_id])?;
     }
+    transaction.commit()?;
     Ok(())
 }
 

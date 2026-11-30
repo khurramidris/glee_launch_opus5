@@ -54,9 +54,12 @@ not required.
 ## Privacy
 
 Everything you write stays in a local database on your computer, and replies
-are generated on your computer. Glee has no telemetry or analytics. The only
-network traffic is the one-time download of the AI files, each checked
-against a SHA-256 fingerprint built into the app. See [PRIVACY.md](PRIVACY.md).
+are generated on your computer. Glee has no telemetry or analytics. Network
+traffic is limited to the one-time download of the AI files (each checked
+against a SHA-256 fingerprint built into the app), optional release update
+checks you can turn off under **Settings → Updates**, and on Windows machines
+missing Microsoft Edge WebView2, the installer's WebView2 bootstrapper. See
+[PRIVACY.md](PRIVACY.md).
 
 ## The AI inside
 

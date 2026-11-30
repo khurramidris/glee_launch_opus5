@@ -13,7 +13,7 @@ function normalizeText(value: string): string {
   return value
     .toLowerCase()
     .replace(/[*_"'`]/g, "")
-    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -266,11 +266,20 @@ const ALLOWED_SHORT_REPLY_TOKENS = new Set([
   "morning",
 ]);
 
+const UNSPACED_SCRIPT_PATTERN =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+
 function isShortUserTurn(latestUserMessage?: string): boolean {
-  const userTokens = normalizeText(latestUserMessage ?? "")
-    .split(" ")
-    .filter(Boolean);
-  return userTokens.length > 0 && userTokens.length <= 3;
+  const normalized = normalizeText(latestUserMessage ?? "");
+  const userTokens = normalized.split(" ").filter(Boolean);
+  if (userTokens.length === 0) {
+    return false;
+  }
+  if (UNSPACED_SCRIPT_PATTERN.test(normalized)) {
+    const compactLength = [...normalized.replace(/\s+/g, "")].length;
+    return compactLength <= 12;
+  }
+  return userTokens.length <= 3;
 }
 
 function containsInsufficientSubstance(
@@ -288,6 +297,10 @@ function containsInsufficientSubstance(
     return true;
   }
 
+  const nonAscii = /[^\x00-\x7F]/u.test(normalized);
+  const hasUnspacedScript = UNSPACED_SCRIPT_PATTERN.test(normalized);
+  const compactLength = [...normalized.replace(/\s+/g, "")].length;
+
   // A terse reply is natural when the user's own turn was terse or a greeting.
   const shortUserTurn =
     isShortUserTurn(latestUserMessage ?? prepared?.context.latestUserMessage) ||
@@ -297,16 +310,23 @@ function containsInsufficientSubstance(
   );
 
   if (tokens.length === 1) {
+    if (nonAscii && compactLength >= 4) {
+      return false;
+    }
     return !recognisedShortAnswer && !shortUserTurn;
   }
 
   if (prepared?.context.mode === "group" && !recognisedShortAnswer && !shortUserTurn) {
     if (tokens.length <= 2 && reply.trim().length < 18) {
+      if (hasUnspacedScript && compactLength >= 6) {
+        return false;
+      }
       return true;
     }
     if (
       tokens.length <= 4 &&
-      !/[.!?"]/u.test(reply) &&
+      !(nonAscii && compactLength >= 8) &&
+      !/[.!?。！？"]/u.test(reply) &&
       !/\b(i|you|we|me|my|your|our|let|can|will|should|need|want|think|see|wait|sorry|please)\b/i.test(
         normalized,
       )

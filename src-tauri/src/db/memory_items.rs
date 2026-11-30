@@ -1151,7 +1151,7 @@ fn prepare_addition(
     })
 }
 
-/// Position of an item that already says the same thing, if any.
+/// Position of an item with the same owner that already says the same thing, if any.
 fn find_duplicate(
     known: &[KnownItem],
     addition: &Addition,
@@ -1162,6 +1162,12 @@ fn find_duplicate(
         .into_iter()
         .collect();
     known.iter().position(|entry| {
+        if entry.item.scope != addition.scope
+            || entry.item.character_id != addition.character_id
+            || entry.item.chat_id != addition.chat_id
+        {
+            return false;
+        }
         if normalize_content_for_dedupe(&entry.item.content) == normalized {
             return true;
         }
@@ -1530,11 +1536,24 @@ fn relevance(candidate: &Candidate, context: &RankingContext) -> f64 {
     let lexical = if terms.is_empty() {
         0.0
     } else {
-        let matched: f64 = terms
-            .iter()
-            .filter_map(|term| context.query_weights.get(term))
-            .sum();
-        (matched / terms.len().clamp(1, 2) as f64).min(1.0)
+        let mut matched = 0.0;
+        let mut has_direct_hit = false;
+        for term in &terms {
+            if let Some(&weight) = context.query_weights.get(term) {
+                matched += weight;
+                if weight >= 1.0 {
+                    has_direct_hit = true;
+                }
+            }
+        }
+        let denominator = if has_direct_hit {
+            (terms.len() as f64 / 4.0)
+                .max(terms.len().clamp(1, 2) as f64)
+                .min(terms.len().max(1) as f64)
+        } else {
+            terms.len().max(1) as f64
+        };
+        (matched / denominator).min(1.0)
     };
     let lexical_relevance = if lexical >= LEXICAL_MIN_OVERLAP {
         0.8 * lexical
@@ -2758,5 +2777,72 @@ mod tests {
         for sql in invalid {
             assert!(connection.execute(sql, []).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn duplicate_detection_does_not_suppress_different_characters() {
+        let f = Fixture::new();
+        let ada = f.character("Ada");
+        let bea = f.character("Bea");
+        let chat =
+            f.db.create_group_chat("group", &[ada.clone(), bea.clone()])
+                .unwrap();
+        let messages = seed_messages(&f, &chat.id, 6);
+        let last = messages.last().unwrap().id.clone();
+
+        let outcome =
+            f.db.store_memory_extraction(&extraction(
+                &chat.id,
+                &last,
+                vec![
+                    add(
+                        "character",
+                        Some(&ada),
+                        "Ada plays classical piano every evening",
+                    ),
+                    add(
+                        "character",
+                        Some(&bea),
+                        "Bea plays classical piano every evening",
+                    ),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(outcome.added.len(), 2);
+        assert_eq!(outcome.skipped, 0);
+    }
+
+    #[test]
+    fn lexical_relevance_rejects_weak_context_only_or_single_long_hits() {
+        let medium = Candidate {
+            item: record(
+                "med",
+                "Sam enjoys quiet cedar woodshop evenings",
+                3,
+                "2000-01-01T00:00:00Z",
+            ),
+            embedding: None,
+        };
+        let context_only = RankingContext {
+            query_weights: HashMap::from([
+                ("cedar".to_string(), RECENT_CONTEXT_WEIGHT),
+                ("woodshop".to_string(), RECENT_CONTEXT_WEIGHT),
+            ]),
+            ignore_terms: HashSet::new(),
+            query_embedding: None,
+        };
+        assert_eq!(relevance(&medium, &context_only), 0.0);
+
+        let long_item = Candidate {
+            item: record(
+                "long",
+                "Sam spent twelve quiet winters restoring antique brass compasses beside northern coastal lighthouses",
+                3,
+                "2000-01-01T00:00:00Z",
+            ),
+            embedding: None,
+        };
+        assert_eq!(relevance(&long_item, &context("coastal", None)), 0.0);
+        assert!(relevance(&long_item, &context("brass compasses", None)) > 0.0);
     }
 }

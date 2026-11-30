@@ -242,8 +242,17 @@ export function sanitizeMemoryContent(raw: unknown): string | null {
     .replace(/^(?:[-•]|\d+[.)])\s+/, "")
     .replace(/^["'“‘]+|["'”’]+$/g, "")
     .trim();
-  text = clipAtBoundary(text, MEMORY_CONTENT_MAX_CHARS).replace(/[.\s]+$/, "");
-  if (text.length < MIN_CONTENT_CHARS || !/\s/.test(text) || text.endsWith("?")) {
+  text = clipAtBoundary(text, MEMORY_CONTENT_MAX_CHARS).replace(/[.。\s]+$/u, "");
+  const hasUnspacedScript =
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u.test(
+      text,
+    );
+  const minLength = hasUnspacedScript ? 4 : MIN_CONTENT_CHARS;
+  if (
+    [...text].length < minLength ||
+    (!hasUnspacedScript && !/\s/.test(text)) ||
+    /[?？]$/u.test(text)
+  ) {
     return null;
   }
   if (/^(?:none|n\/a|nothing|null|unknown|no memories?)\b/i.test(text)) {

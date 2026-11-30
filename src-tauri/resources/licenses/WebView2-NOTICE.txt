@@ -1,8 +1,9 @@
 Microsoft Edge WebView2 Runtime
 
-Glee's Windows offline installer embeds Microsoft's redistributable Evergreen
-Standalone Installer through Tauri's `offlineInstaller` bundle mode. The
-WebView2 Runtime is installed and serviced separately by Microsoft.
+Glee's Windows installer uses Microsoft's Evergreen WebView2 Bootstrapper
+through Tauri's `embedBootstrapper` bundle mode. On machines without WebView2
+already present, the installer downloads and installs the WebView2 Runtime,
+which is serviced separately by Microsoft.
 
 Distribution documentation and current terms:
 https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution

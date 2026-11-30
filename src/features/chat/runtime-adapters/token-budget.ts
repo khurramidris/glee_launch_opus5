@@ -19,6 +19,9 @@ export interface FittedChatMessages {
   latestUserMessageClipped: boolean;
 }
 
+const UNSPACED_SCRIPT_PATTERN =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+
 export function estimateTextTokens(value: string): number {
   const normalized = value.trim();
   if (!normalized) {
@@ -31,7 +34,11 @@ export function estimateTextTokens(value: string): number {
       return total + Math.max(1, Math.ceil(segment.length / 4));
     }
     if (/^[\p{L}\p{N}_]+$/u.test(segment)) {
-      return total + Math.max(1, Math.ceil([...segment].length / 2));
+      const codePoints = [...segment].length;
+      if (UNSPACED_SCRIPT_PATTERN.test(segment)) {
+        return total + Math.max(1, Math.ceil(codePoints * 1.5));
+      }
+      return total + Math.max(1, codePoints);
     }
     return total + 1;
   }, 0);
@@ -61,6 +68,30 @@ export function clampOutputTokens(
   );
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function sliceFromStart(value: string, length: number): string {
+  let end = Math.max(0, Math.min(length, value.length));
+  if (end > 0 && end < value.length && isHighSurrogate(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
+function sliceFromEnd(value: string, length: number): string {
+  let start = Math.max(0, value.length - Math.max(0, length));
+  if (start > 0 && start < value.length && isLowSurrogate(value.charCodeAt(start))) {
+    start += 1;
+  }
+  return value.slice(start);
+}
+
 function clipTextToTokenBudget(
   value: string,
   maxTokens: number,
@@ -84,11 +115,12 @@ function clipTextToTokenBudget(
       ? (() => {
           const headLength = Math.floor(length * 0.38);
           const tailLength = Math.max(1, length - headLength);
-          return `${normalized.slice(0, headLength).trimEnd()}${marker}${normalized
-            .slice(-tailLength)
-            .trimStart()}`;
+          return `${sliceFromStart(normalized, headLength).trimEnd()}${marker}${sliceFromEnd(
+            normalized,
+            tailLength,
+          ).trimStart()}`;
         })()
-      : `${normalized.slice(0, length).trimEnd()}...`;
+      : `${sliceFromStart(normalized, length).trimEnd()}...`;
     if (estimateTextTokens(candidate) <= maxTokens) {
       best = candidate;
       low = length + 1;

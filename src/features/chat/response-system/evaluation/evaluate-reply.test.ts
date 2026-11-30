@@ -1929,4 +1929,23 @@ describe("evaluateCharacterReply", () => {
       expect(result.fatal).toBe(true);
     });
   });
+
+  describe("non-Latin and CJK replies", () => {
+    it("accepts natural replies in Japanese, Chinese, Arabic, and Russian without insufficient_substance", () => {
+      for (const reply of [
+        "もちろん覚えているよ。今夜また港で会おう。",
+        "我当然记得那个承诺，晚上在老地方见。",
+        "بالطبع أتذكر ذلك الوعد، سأنتظرك عند الميناء عند الغسق.",
+        "Конечно, я помню наш разговор у старой гавани.",
+      ]) {
+        const result = evaluateCharacterReply({
+          reply,
+          speakerName: "Luna",
+          latestUserMessage: "Do you remember?",
+        });
+        expect(result.reasons, reply).not.toContain("insufficient_substance");
+        expect(result.fatal, reply).toBe(false);
+      }
+    });
+  });
 });

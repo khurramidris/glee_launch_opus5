@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -550,12 +550,62 @@ impl Database {
             return Err(AppError::Validation("chat id cannot be empty".to_string()));
         }
 
-        let connection = self.open_connection()?;
-        let affected = connection.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+        let mut connection = self.open_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: i64 =
+            transaction.query_row("SELECT COUNT(1) FROM chats WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })?;
+        if exists == 0 {
+            return Err(AppError::NotFound(format!("chat {id} was not found")));
+        }
+
+        // Clean message-linked records before deleting messages/chat so legacy
+        // upgraded tables lacking ON DELETE CASCADE leave no orphaned rows.
+        transaction.execute(
+            "DELETE FROM message_embedding_invalidations
+             WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?1)",
+            [id],
+        )?;
+        let has_chunk_status: i64 = transaction.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'message_embedding_chunk_status'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_chunk_status > 0 {
+            transaction.execute(
+                "DELETE FROM message_embedding_chunk_status
+                 WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?1)",
+                [id],
+            )?;
+        }
+
+        if self.vector_search {
+            super::messages::delete_chat_vectors(&transaction, id)?;
+        }
+
+        transaction.execute("DELETE FROM messages WHERE chat_id = ?1", [id])?;
+        transaction.execute("DELETE FROM chat_participants WHERE chat_id = ?1", [id])?;
+        transaction.execute("DELETE FROM chat_memory WHERE chat_id = ?1", [id])?;
+        transaction.execute("DELETE FROM chat_preset_profiles WHERE chat_id = ?1", [id])?;
+        transaction.execute(
+            "DELETE FROM chat_relationship_states WHERE chat_id = ?1",
+            [id],
+        )?;
+        transaction.execute(
+            "DELETE FROM memory_extraction_state WHERE chat_id = ?1",
+            [id],
+        )?;
+        transaction.execute(
+            "DELETE FROM memory_items WHERE scope = 'chat' AND chat_id = ?1",
+            [id],
+        )?;
+        let affected = transaction.execute("DELETE FROM chats WHERE id = ?1", [id])?;
         if affected == 0 {
             return Err(AppError::NotFound(format!("chat {id} was not found")));
         }
 
+        transaction.commit()?;
         Ok(())
     }
 }

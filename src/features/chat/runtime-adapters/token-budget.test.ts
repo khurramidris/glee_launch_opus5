@@ -3,6 +3,7 @@ import type { LlamaChatMessage } from "../../../types";
 import {
   clampOutputTokens,
   estimateChatMessagesTokens,
+  estimateTextTokens,
   fitChatMessagesToContextWindow,
 } from "./token-budget";
 
@@ -50,5 +51,23 @@ describe("runtime token budget", () => {
     expect(fitted.latestUserMessageClipped).toBe(true);
     expect(fitted.messages[fitted.messages.length - 1]?.content).toContain(ending);
     expect(fitted.estimatedInputTokens).toBeLessThanOrEqual(fitted.inputTokenBudget);
+  });
+
+  it("estimates CJK scripts conservatively and never splits UTF-16 surrogate pairs when clipping", () => {
+    const cjk = "今日は静かな港の灯台で古い地図を確認しよう";
+    expect(estimateTextTokens(cjk)).toBeGreaterThanOrEqual([...cjk].length);
+
+    const emojiPaste = "🌊🏮".repeat(2500);
+    const fitted = fitChatMessagesToContextWindow(
+      [
+        { role: "system", content: "Stay in character." },
+        { role: "user", content: emojiPaste },
+      ],
+      { contextWindowTokens: 1024, maxOutputTokens: 256 },
+    );
+
+    const userContent = fitted.messages[fitted.messages.length - 1]?.content ?? "";
+    expect(fitted.latestUserMessageClipped).toBe(true);
+    expect(() => encodeURIComponent(userContent)).not.toThrow();
   });
 });

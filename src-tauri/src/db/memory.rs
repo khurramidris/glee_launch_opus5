@@ -803,26 +803,34 @@ fn stem_similarity_token(token: &str) -> String {
         return token.to_string();
     }
 
-    if token.len() > 6_usize && token.ends_with("ingly") {
-        return token.trim_end_matches("ingly").to_string();
+    if token.len() > 6_usize {
+        if let Some(stem) = token.strip_suffix("ingly") {
+            return stem.to_string();
+        }
     }
-    if token.len() > 5_usize && token.ends_with("edly") {
-        return token.trim_end_matches("edly").to_string();
+    if token.len() > 5_usize {
+        if let Some(stem) = token.strip_suffix("edly") {
+            return stem.to_string();
+        }
+        if let Some(stem) = token.strip_suffix("ing") {
+            return stem.to_string();
+        }
     }
-    if token.len() > 5_usize && token.ends_with("ing") {
-        return token.trim_end_matches("ing").to_string();
+    if token.len() > 4_usize {
+        if let Some(stem) = token.strip_suffix("ed") {
+            return stem.to_string();
+        }
+        if let Some(stem) = token.strip_suffix("ly") {
+            return stem.to_string();
+        }
+        if let Some(stem) = token.strip_suffix("es") {
+            return stem.to_string();
+        }
     }
-    if token.len() > 4_usize && token.ends_with("ed") {
-        return token.trim_end_matches("ed").to_string();
-    }
-    if token.len() > 4_usize && token.ends_with("ly") {
-        return token.trim_end_matches("ly").to_string();
-    }
-    if token.len() > 4_usize && token.ends_with("es") {
-        return token.trim_end_matches("es").to_string();
-    }
-    if token.len() > 3_usize && token.ends_with('s') && !token.ends_with("ss") {
-        return token.trim_end_matches('s').to_string();
+    if token.len() > 3_usize && !token.ends_with("ss") {
+        if let Some(stem) = token.strip_suffix('s') {
+            return stem.to_string();
+        }
     }
 
     token.to_string()
@@ -1061,5 +1069,15 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn stem_similarity_token_strips_suffix_once() {
+        assert_eq!(stem_similarity_token("ringing"), "ring");
+        assert_eq!(stem_similarity_token("singing"), "sing");
+        assert_eq!(stem_similarity_token("dresses"), "dress");
+        assert_eq!(stem_similarity_token("deeded"), "deed");
+        assert_eq!(stem_similarity_token("james"), "jame");
+        assert_eq!(stem_similarity_token("glass"), "glass");
     }
 }

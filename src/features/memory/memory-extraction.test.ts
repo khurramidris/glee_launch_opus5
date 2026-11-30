@@ -152,6 +152,15 @@ describe("sanitizeMemoryContent", () => {
     expect(long.length).toBeGreaterThan(100);
     expect(long.endsWith(" ")).toBe(false);
   });
+
+  it("accepts unspaced CJK memory statements and rejects CJK questions or short fragments", () => {
+    expect(sanitizeMemoryContent("サムはピーナッツアレルギーがある。")).toBe(
+      "サムはピーナッツアレルギーがある",
+    );
+    expect(sanitizeMemoryContent("小李每周五晚上练习钢琴。")).toBe("小李每周五晚上练习钢琴");
+    expect(sanitizeMemoryContent("小李喜欢喝什么茶？")).toBeNull();
+    expect(sanitizeMemoryContent("茶")).toBeNull();
+  });
 });
 
 describe("parseMemoryExtraction", () => {

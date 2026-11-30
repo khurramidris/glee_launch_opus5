@@ -497,12 +497,12 @@ impl Database {
     }
 
     pub fn prepare_embedding_backfill(&self, chat_id: &str, dimensions: usize) -> AppResult<()> {
-        let Some(connection) = self.open_vec_connection()? else {
+        let Some(mut connection) = self.open_vec_connection()? else {
             return Ok(());
         };
         let table_name = Self::ensure_vec_table(&connection, dimensions)?;
         // One cleanup per background job; foreground lookups never scan stale rows.
-        super::cleanup_stale_vec_rows(&connection, &table_name, chat_id)
+        super::cleanup_stale_vec_rows(&mut connection, &table_name, chat_id)
     }
 
     /// Vector recall over a chat's history. Hits farther than
@@ -683,7 +683,10 @@ pub(super) fn assert_expected_epoch(
     Ok(())
 }
 
-fn delete_chat_vectors(transaction: &rusqlite::Transaction<'_>, chat_id: &str) -> AppResult<()> {
+pub(super) fn delete_chat_vectors(
+    transaction: &rusqlite::Transaction<'_>,
+    chat_id: &str,
+) -> AppResult<()> {
     for table_name in vector_table_names(transaction)? {
         let sql = format!("DELETE FROM {table_name} WHERE chat_id = ?1");
         transaction.execute(&sql, [chat_id])?;
@@ -1121,5 +1124,62 @@ mod vector_tests {
             skipping.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
             vec![middle.id.clone(), oldest.id.clone()]
         );
+    }
+
+    #[test]
+    fn deleting_a_chat_purges_its_vectors_and_backfill_sweeps_orphans() {
+        let f = Fixture::new();
+        let chat_a = f.db.create_chat("a", None).unwrap();
+        let chat_b = f.db.create_chat("b", None).unwrap();
+        let msg_a = f.message(&chat_a.id, "Alpha secret harbor passage.");
+        let msg_b = f.message(&chat_b.id, "Beta preserved passage.");
+        f.db.upsert_message_embeddings(&msg_a, "v2", &[chunk(&msg_a.content, &[1.0, 0.0])])
+            .unwrap();
+        f.db.upsert_message_embeddings(&msg_b, "v2", &[chunk(&msg_b.content, &[0.0, 1.0])])
+            .unwrap();
+
+        f.db.delete_chat(&chat_a.id).unwrap();
+
+        let c = f.db.open_vec_connection().unwrap().unwrap();
+        let a_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM message_embedding_chunk_vec_2 WHERE chat_id = ?1",
+                [&chat_a.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let b_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM message_embedding_chunk_vec_2 WHERE chat_id = ?1",
+                [&chat_b.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_count, 0);
+        assert_eq!(b_count, 1);
+
+        c.execute(
+            "INSERT INTO message_embedding_chunk_vec_2 (chunk_id, message_id, embedding, embedding_model_id, chat_id, content)
+             VALUES ('orphan-chunk', 'orphan-msg', '[1.0, 0.0]', 'v2', 'deleted-chat', 'orphan text')",
+            [],
+        )
+        .unwrap();
+        f.db.prepare_embedding_backfill(&chat_b.id, 2).unwrap();
+        let orphan_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM message_embedding_chunk_vec_2 WHERE chat_id = 'deleted-chat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let b_count_after: i64 = c
+            .query_row(
+                "SELECT count(*) FROM message_embedding_chunk_vec_2 WHERE chat_id = ?1",
+                [&chat_b.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_count, 0);
+        assert_eq!(b_count_after, 1);
     }
 }
