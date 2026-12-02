@@ -145,8 +145,13 @@ export function useDiagnostics() {
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
 
     async function load(): Promise<void> {
+      if (inFlight) {
+        return;
+      }
+      inFlight = true;
       try {
         const [latest, backups] = await Promise.all([
           getDiagnosticsSnapshot(),
@@ -159,6 +164,7 @@ export function useDiagnostics() {
       } catch {
         // Diagnostics refresh is best-effort. Explicit actions surface errors.
       } finally {
+        inFlight = false;
         if (!cancelled) {
           setLoadingDiagnostics(false);
         }

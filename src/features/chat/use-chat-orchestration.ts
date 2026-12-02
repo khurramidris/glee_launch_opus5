@@ -684,7 +684,6 @@ export function useChatOrchestration(
     messagesByChat,
     participantsByChat,
     memoryByChat,
-    composerInput,
     replyStateByChat,
     editingMessageDraft,
     setChats,
@@ -1818,7 +1817,10 @@ export function useChatOrchestration(
       if (!activeChat) {
         return;
       }
-      const composerSnapshot = composerInput;
+      const composerSnapshot =
+        typeof chatStore.getState().composerInput === "string"
+          ? chatStore.getState().composerInput
+          : "";
       const draftText = (
         typeof textOrEvent === "string" ? textOrEvent : composerSnapshot
       ).trim();
@@ -1921,7 +1923,6 @@ export function useChatOrchestration(
     [
       abortBackgroundWork,
       activeChat,
-      composerInput,
       composerRef,
       persistMemory,
       processReplyQueue,

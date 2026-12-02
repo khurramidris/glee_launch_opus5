@@ -1,4 +1,4 @@
-import type { CSSProperties, HTMLAttributes } from "react";
+import type { CSSProperties, HTMLAttributes, ReactNode } from "react";
 import branchIcon from "../assets/icons/branch.svg";
 import createCharacterIcon from "../assets/icons/create-character.svg";
 import deleteIcon from "../assets/icons/delete.svg";
@@ -71,5 +71,22 @@ export function GleeIcon({
       className={`glee-icon${className ? ` ${className}` : ""}`}
       style={iconStyle}
     />
+  );
+}
+
+export function IconLabel({
+  icon,
+  children,
+  size = 15,
+}: {
+  icon: GleeIconName;
+  children: ReactNode;
+  size?: number;
+}) {
+  return (
+    <span className="glee-icon-label">
+      <GleeIcon name={icon} size={size} />
+      <span>{children}</span>
+    </span>
   );
 }

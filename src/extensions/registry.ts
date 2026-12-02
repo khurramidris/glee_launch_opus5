@@ -69,6 +69,7 @@ interface Entry {
 
 export class ExtensionRegistry {
   private readonly entries = new Map<string, Entry>();
+  private readonly activating = new Set<string>();
   private readonly userDisabled = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private readonly logs = new Map<string, LogEntry[]>();
@@ -464,65 +465,71 @@ export class ExtensionRegistry {
   }
 
   private async activate(entry: Entry): Promise<void> {
-    if (entry.status !== "inactive") {
+    if (entry.status !== "inactive" || this.activating.has(entry.extension.id)) {
       return;
     }
     const { extension } = entry;
-    for (const depId of extension.dependencies ?? []) {
-      const dep = this.entries.get(depId);
-      if (!dep || dep.status !== "active") {
-        markDisabled(
-          entry,
-          "dependency",
-          dep
-            ? `Needs "${dep.extension.name}", which is not running.`
-            : `Needs "${depId}", which is not installed.`,
-        );
-        this.changed();
-        return;
-      }
-    }
-
-    const session: Session = { alive: true };
-    entry.session = session;
-    const context = createContext({
-      extension,
-      granted: new Set<Permission>(extension.permissions),
-      session,
-      registrations: this.registrations,
-      bus: this.bus,
-      storage: this.storage,
-      logger: this.createLogger(extension.id),
-    });
-
-    this.batch += 1;
+    this.activating.add(extension.id);
     try {
-      const result = await runIsolated(() => extension.activate(context), this.activationTimeoutMs);
-      if (!session.alive) {
-        // Turned off while starting: undo whatever it managed to register.
-        this.registrations.removeExtension(extension.id);
-        this.bus.removeExtension(extension.id);
-        if (result.ok) {
-          this.runDeactivate(entry);
+      for (const depId of extension.dependencies ?? []) {
+        const dep = this.entries.get(depId);
+        if (!dep || dep.status !== "active") {
+          markDisabled(
+            entry,
+            "dependency",
+            dep
+              ? `Needs "${dep.extension.name}", which is not running.`
+              : `Needs "${depId}", which is not installed.`,
+          );
+          this.changed();
+          return;
         }
-        return;
       }
-      if (result.ok) {
-        entry.status = "active";
-        this.log(extension.id, "info", "Activated.");
-      } else {
-        this.stop(entry, "failed", undefined, `Could not start: ${result.failure.message}`);
-        this.tracker.record(extension.id, result.failure);
-        this.log(extension.id, "error", `Activation failed: ${result.failure.message}`);
+
+      const session: Session = { alive: true };
+      entry.session = session;
+      const context = createContext({
+        extension,
+        granted: new Set<Permission>(extension.permissions),
+        session,
+        registrations: this.registrations,
+        bus: this.bus,
+        storage: this.storage,
+        logger: this.createLogger(extension.id),
+      });
+
+      this.batch += 1;
+      try {
+        const result = await runIsolated(() => extension.activate(context), this.activationTimeoutMs);
+        if (!session.alive) {
+          // Turned off while starting: undo whatever it managed to register.
+          this.registrations.removeExtension(extension.id);
+          this.bus.removeExtension(extension.id);
+          if (result.ok) {
+            this.runDeactivate(entry);
+          }
+          return;
+        }
+        if (result.ok) {
+          entry.status = "active";
+          this.log(extension.id, "info", "Activated.");
+        } else {
+          this.stop(entry, "failed", undefined, `Could not start: ${result.failure.message}`);
+          this.tracker.record(extension.id, result.failure);
+          this.log(extension.id, "error", `Activation failed: ${result.failure.message}`);
+        }
+      } finally {
+        this.batch -= 1;
+        this.changed();
       }
     } finally {
-      this.batch -= 1;
-      this.changed();
+      this.activating.delete(extension.id);
     }
   }
 
   /** Synchronously removes everything an extension contributed. */
   private stop(entry: Entry, status: ExtensionStatus, by?: DisabledBy, reason?: string): void {
+    this.activating.delete(entry.extension.id);
     const wasActive = entry.status === "active";
     if (entry.session) {
       entry.session.alive = false;

@@ -101,13 +101,15 @@ export function useRuntimeManagement() {
       if (progress) {
         setModelDownloadProgress(progress);
       }
-    }).then((dispose) => {
-      if (disposed) {
-        dispose();
-      } else {
-        unlisten = dispose;
-      }
-    });
+    })
+      .then((dispose) => {
+        if (disposed) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
       unlisten?.();
@@ -227,11 +229,8 @@ export function useRuntimeManagement() {
                 ? `${latest.error ?? "Runtime failed unexpectedly."} Log: ${latest.logFile}`
                 : (latest.error ?? "Runtime failed unexpectedly."),
             });
+            void syncDiagnosticsSnapshot().catch(() => undefined);
           }
-        }
-        const diagnostics = await getDiagnosticsSnapshot();
-        if (!cancelled) {
-          setSnapshot(diagnostics);
         }
       } catch {
         // Polling is best-effort; runtime controls surface explicit failures.
@@ -243,7 +242,7 @@ export function useRuntimeManagement() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [setDetailTab, setNotice, setRuntime, setSnapshot]);
+  }, [setDetailTab, setNotice, setRuntime, syncDiagnosticsSnapshot]);
 
   const importSelectedModelPath = useCallback(async (selected: string) => {
     const normalizedPath = selected.trim();
@@ -406,6 +405,9 @@ export function useRuntimeManagement() {
   );
 
   const startSelectedRuntime = useCallback(async (reason: "manual" | "auto" = "manual") => {
+    if (startingRuntime) {
+      return;
+    }
     if (!activeModel) {
       setNotice({ kind: "error", message: "Import/select a model first." });
       return;
@@ -446,6 +448,7 @@ export function useRuntimeManagement() {
     setNotice,
     setRuntime,
     setStartingRuntime,
+    startingRuntime,
     syncDiagnosticsSnapshot,
     surfaceRuntimeFailure,
   ]);

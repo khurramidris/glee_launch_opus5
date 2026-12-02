@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   CreateMemoryItemPayload,
   DeleteMemoryItemsForPayload,
@@ -242,7 +242,15 @@ function MemoryRow({
               Restore
             </button>
           ) : (
-            <button type="button" className="ghost" onClick={() => setEditing(true)}>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                setDraft(item.content);
+                setKind(item.kind);
+                setEditing(true);
+              }}
+            >
               Edit
             </button>
           )}
@@ -298,8 +306,12 @@ function AddMemoryForm({
   const [pinned, setPinned] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const needsCharacter = scope === "character";
-  const canSave = content.trim().length > 0 && (!needsCharacter || Boolean(characterId));
+  const selectedScope: MemoryScope = scope === "chat" && !chatId ? "user" : scope;
+  const selectedCharacterId = characters.some((character) => character.id === characterId)
+    ? characterId
+    : (characters[0]?.id ?? "");
+  const needsCharacter = selectedScope === "character";
+  const canSave = content.trim().length > 0 && (!needsCharacter || Boolean(selectedCharacterId));
 
   async function submit() {
     if (!canSave) {
@@ -307,9 +319,9 @@ function AddMemoryForm({
     }
     setSaving(true);
     const created = await createItem({
-      scope,
-      ...(needsCharacter ? { characterId } : {}),
-      ...(scope === "chat" && chatId ? { chatId } : {}),
+      scope: selectedScope,
+      ...(needsCharacter ? { characterId: selectedCharacterId } : {}),
+      ...(selectedScope === "chat" && chatId ? { chatId } : {}),
       kind,
       content: content.trim(),
       importance,
@@ -344,7 +356,7 @@ function AddMemoryForm({
         <select
           className="search-input"
           aria-label="Who remembers it"
-          value={scope}
+          value={selectedScope}
           onChange={(event) => setScope(event.target.value as MemoryScope)}
         >
           <option value="user">About you (all characters)</option>
@@ -357,7 +369,7 @@ function AddMemoryForm({
           <select
             className="search-input"
             aria-label="Character"
-            value={characterId}
+            value={selectedCharacterId}
             onChange={(event) => setCharacterId(event.target.value)}
           >
             {characters.map((character) => (
@@ -423,30 +435,40 @@ export function MemoryManager({
   const [adding, setAdding] = useState(false);
   const [confirming, setConfirming] = useState<string | null>(null);
 
+  useEffect(() => {
+    setCharacterFilter(initialCharacterId ?? "all");
+  }, [initialCharacterId]);
+
+  const effectiveCharacterFilter =
+    characterFilter === "all" || characters.some((character) => character.id === characterFilter)
+      ? characterFilter
+      : "all";
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return items.filter((item) => {
       if (scopeFilter !== "all" && item.scope !== scopeFilter) {
         return false;
       }
-      if (characterFilter !== "all") {
+      if (effectiveCharacterFilter !== "all") {
         // A character filter keeps that character's items and the user items it can also recall.
         if (item.scope === "chat") {
           return false;
         }
-        if (item.scope === "character" && item.characterId !== characterFilter) {
+        if (item.scope === "character" && item.characterId !== effectiveCharacterFilter) {
           return false;
         }
       }
       return matchesQuery(item, needle);
     });
-  }, [items, query, scopeFilter, characterFilter]);
+  }, [items, query, scopeFilter, effectiveCharacterFilter]);
 
   const groups = useMemo(
     () => groupMemoryItems(visible, characters, chatId ? undefined : chatTitles),
     [visible, characters, chatId, chatTitles],
   );
-  const filtering = query.trim() !== "" || scopeFilter !== "all" || characterFilter !== "all";
+  const filtering =
+    query.trim() !== "" || scopeFilter !== "all" || effectiveCharacterFilter !== "all";
 
   return (
     <div className="memory-manager">
@@ -474,7 +496,7 @@ export function MemoryManager({
           <select
             className="search-input"
             aria-label="Filter by character"
-            value={characterFilter}
+            value={effectiveCharacterFilter}
             onChange={(event) => setCharacterFilter(event.target.value)}
           >
             <option value="all">All characters</option>

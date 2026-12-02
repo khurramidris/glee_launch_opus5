@@ -53,123 +53,131 @@ function describeError(error: unknown): string {
   return "Something went wrong while updating. Please try again.";
 }
 
-export const useUpdateStore = create<UpdateState>((set, get) => ({
-  status: "idle",
-  info: null,
-  progress: null,
-  error: null,
-  settings: null,
-  lastCheckedAt: null,
-  installerPath: null,
-  dismissedVersion: null,
-  quitRequested: false,
+export const useUpdateStore = create<UpdateState>((set, get) => {
+  let downloadSeq = 0;
 
-  async loadSettings() {
-    try {
-      set({ settings: await getUpdateSettings() });
-    } catch {
-      // Settings are optional; defaults apply.
-    }
-  },
+  return {
+    status: "idle",
+    info: null,
+    progress: null,
+    error: null,
+    settings: null,
+    lastCheckedAt: null,
+    installerPath: null,
+    dismissedVersion: null,
+    quitRequested: false,
 
-  async setAutoCheck(enabled) {
-    try {
-      set({ settings: await setUpdateSettings({ autoCheck: enabled }) });
-    } catch (error) {
-      set({ error: describeError(error) });
-    }
-  },
+    async loadSettings() {
+      try {
+        set({ settings: await getUpdateSettings() });
+      } catch {
+        // Settings are optional; defaults apply.
+      }
+    },
 
-  async check(manual = false) {
-    const { status, settings } = get();
-    if (status === "checking" || status === "downloading" || status === "installing") return;
-    if (!manual && settings && (!settings.autoCheck || !settings.updatesEnabled)) return;
-    const previous = { status, error: get().error };
-    set({ status: "checking", error: null, ...(manual ? { dismissedVersion: null } : {}) });
-    try {
-      const info = await checkForUpdate(manual);
-      const sameReadyVersion =
-        previous.status === "ready" && get().info?.latestVersion === info.latestVersion;
+    async setAutoCheck(enabled) {
+      try {
+        set({ settings: await setUpdateSettings({ autoCheck: enabled }) });
+      } catch (error) {
+        set({ error: describeError(error) });
+      }
+    },
+
+    async check(manual = false) {
+      const { status, settings } = get();
+      if (status === "checking" || status === "downloading" || status === "installing") return;
+      if (!manual && settings && (!settings.autoCheck || !settings.updatesEnabled)) return;
+      const previous = { status, error: get().error };
+      set({ status: "checking", error: null, ...(manual ? { dismissedVersion: null } : {}) });
+      try {
+        const info = await checkForUpdate(manual);
+        const sameReadyVersion =
+          previous.status === "ready" && get().info?.latestVersion === info.latestVersion;
+        set({
+          info,
+          lastCheckedAt: Date.now(),
+          status: sameReadyVersion ? "ready" : info.available ? "available" : "idle",
+          ...(sameReadyVersion ? {} : { progress: null, installerPath: null }),
+        });
+      } catch (error) {
+        // Offline or GitHub unreachable: stay quiet unless the user asked.
+        if (manual) {
+          set({ status: "error", error: describeError(error) });
+        } else {
+          set({ status: previous.status === "error" ? "idle" : previous.status, error: previous.error });
+        }
+      }
+    },
+
+    async download() {
+      const { info, status } = get();
+      if (!info?.available || !info.asset) return;
+      if (status === "downloading" || status === "installing") return;
+      const seq = ++downloadSeq;
       set({
-        info,
-        lastCheckedAt: Date.now(),
-        status: sameReadyVersion ? "ready" : info.available ? "available" : "idle",
-        ...(sameReadyVersion ? {} : { progress: null, installerPath: null }),
+        status: "downloading",
+        error: null,
+        progress: { downloadedBytes: 0, totalBytes: info.asset.sizeBytes, phase: "downloading" },
       });
-    } catch (error) {
-      // Offline or GitHub unreachable: stay quiet unless the user asked.
-      if (manual) {
-        set({ status: "error", error: describeError(error) });
-      } else {
-        set({ status: previous.status === "error" ? "idle" : previous.status, error: previous.error });
+      try {
+        const path = await downloadUpdate();
+        if (seq !== downloadSeq) return;
+        set({ status: "ready", installerPath: path });
+      } catch (error) {
+        // A user-initiated cancel (or a newer download attempt) supersedes this request.
+        if (seq !== downloadSeq) return;
+        if (get().status === "downloading") {
+          set({ status: "error", error: describeError(error), progress: null });
+        }
       }
-    }
-  },
+    },
 
-  async download() {
-    const { info, status } = get();
-    if (!info?.available || !info.asset) return;
-    if (status === "downloading" || status === "installing") return;
-    set({
-      status: "downloading",
-      error: null,
-      progress: { downloadedBytes: 0, totalBytes: info.asset.sizeBytes, phase: "downloading" },
-    });
-    try {
-      const path = await downloadUpdate();
-      set({ status: "ready", installerPath: path });
-    } catch (error) {
-      // A user-initiated cancel moves back to "available" in cancel().
-      if (get().status === "downloading") {
-        set({ status: "error", error: describeError(error), progress: null });
+    async install() {
+      const { installerPath, status } = get();
+      if (!installerPath || status === "installing") return;
+      set({ status: "installing", error: null });
+      try {
+        const outcome = await installUpdate(installerPath);
+        set({ status: "ready", quitRequested: outcome.shouldQuit });
+      } catch (error) {
+        set({ status: "error", error: describeError(error), installerPath: null });
       }
-    }
-  },
+    },
 
-  async install() {
-    const { installerPath, status } = get();
-    if (!installerPath || status === "installing") return;
-    set({ status: "installing", error: null });
-    try {
-      const outcome = await installUpdate(installerPath);
-      set({ status: "ready", quitRequested: outcome.shouldQuit });
-    } catch (error) {
-      set({ status: "error", error: describeError(error), installerPath: null });
-    }
-  },
+    async skip() {
+      const { info } = get();
+      if (!info || info.mandatory) return;
+      try {
+        set({ settings: await skipUpdateVersion(info.latestVersion) });
+      } catch {
+        // The banner is still dismissed for this session below.
+      }
+      set({ status: "idle", progress: null, dismissedVersion: info.latestVersion });
+    },
 
-  async skip() {
-    const { info } = get();
-    if (!info || info.mandatory) return;
-    try {
-      set({ settings: await skipUpdateVersion(info.latestVersion) });
-    } catch {
-      // The banner is still dismissed for this session below.
-    }
-    set({ status: "idle", progress: null, dismissedVersion: info.latestVersion });
-  },
+    dismiss() {
+      const { info } = get();
+      if (!info || info.mandatory) return;
+      set({ dismissedVersion: info.latestVersion });
+    },
 
-  dismiss() {
-    const { info } = get();
-    if (!info || info.mandatory) return;
-    set({ dismissedVersion: info.latestVersion });
-  },
+    async cancel() {
+      if (get().status !== "downloading") return;
+      downloadSeq += 1;
+      set({ status: "available", progress: null, error: null });
+      try {
+        await cancelUpdateDownload();
+      } catch {
+        // Nothing to cancel.
+      }
+    },
 
-  async cancel() {
-    if (get().status !== "downloading") return;
-    set({ status: "available", progress: null, error: null });
-    try {
-      await cancelUpdateDownload();
-    } catch {
-      // Nothing to cancel.
-    }
-  },
-
-  applyProgress(progress) {
-    if (get().status !== "downloading") return;
-    set({ progress });
-  },
-}));
+    applyProgress(progress) {
+      if (get().status !== "downloading") return;
+      set({ progress });
+    },
+  };
+});
 
 export const updateStore = useUpdateStore;
 

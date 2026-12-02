@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./app-error-boundary.css";
 
 interface AppErrorBoundaryProps {
@@ -28,25 +29,46 @@ export class AppErrorBoundary extends Component<
     window.location.reload();
   };
 
+  private closeWindow = (): void => {
+    try {
+      void getCurrentWindow().close().catch(() => window.close());
+    } catch {
+      window.close();
+    }
+  };
+
   render(): ReactNode {
     if (!this.state.failed) {
       return this.props.children;
     }
 
     return (
-      <main className="app-error-boundary">
-        <section className="app-error-card" role="alert" aria-live="assertive">
-          <span className="app-error-kicker">Glee needs a restart</span>
-          <h1>Something unexpected interrupted the workspace.</h1>
-          <p>
-            Your local conversations are still stored on this device. Reload Glee,
-            then open Diagnostics &amp; Recovery if the problem happens again.
-          </p>
-          <button type="button" onClick={this.reload}>
-            Reload Glee
+      <div className="app-error-shell">
+        <header className="app-error-topbar" data-tauri-drag-region>
+          <span className="app-error-brand" data-tauri-drag-region>Glee</span>
+          <button
+            type="button"
+            className="app-error-close"
+            aria-label="Close Glee"
+            onClick={this.closeWindow}
+          >
+            Close
           </button>
-        </section>
-      </main>
+        </header>
+        <main className="app-error-boundary">
+          <section className="app-error-card" role="alert" aria-live="assertive">
+            <span className="app-error-kicker">Glee needs a restart</span>
+            <h1>Something unexpected interrupted the workspace.</h1>
+            <p>
+              Your local conversations are still stored on this device. Reload Glee,
+              then open Diagnostics &amp; Recovery if the problem happens again.
+            </p>
+            <button type="button" onClick={this.reload}>
+              Reload Glee
+            </button>
+          </section>
+        </main>
+      </div>
     );
   }
 }

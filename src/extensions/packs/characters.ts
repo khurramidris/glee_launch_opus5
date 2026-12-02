@@ -74,9 +74,13 @@ export function validateCharacter(
     issues.add(path, "Must be an object.");
     return undefined;
   }
+  const isWrapped = typeof raw.spec === "string" && isPlainObject(raw.data);
+  if (isWrapped) {
+    rejectUnknownKeys(raw, ["spec", "spec_version", "data"], path, issues);
+  }
   const source = unwrap(raw);
   const allowed = Object.values(ALIASES).flat();
-  rejectUnknownKeys(source, allowed, path, issues);
+  rejectUnknownKeys(source, allowed, isWrapped ? `${path}.data` : path, issues);
 
   const before = issues.items.length;
   const out: Record<string, unknown> = {};

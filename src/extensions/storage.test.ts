@@ -42,6 +42,18 @@ describe("extension storage", () => {
     await expect(store.set("extra", 1)).rejects.toThrow(/at most/);
     await expect(store.set("k0", 99)).resolves.toBeUndefined();
   });
+
+  it("serializes concurrent set calls so key quota cannot be bypassed", async () => {
+    const store = createExtensionStorage("x.y", createMemoryStorageAdapter());
+    const results = await Promise.allSettled(
+      Array.from({ length: STORAGE_LIMITS.maxKeys + 5 }, (_, i) => store.set(`k${i}`, i)),
+    );
+    const fulfilled = results.filter((entry) => entry.status === "fulfilled");
+    const rejected = results.filter((entry) => entry.status === "rejected");
+    expect(fulfilled).toHaveLength(STORAGE_LIMITS.maxKeys);
+    expect(rejected).toHaveLength(5);
+    await expect(store.keys()).resolves.toHaveLength(STORAGE_LIMITS.maxKeys);
+  });
 });
 
 describe("version compatibility", () => {

@@ -140,20 +140,24 @@ describe("redaction without chat:read", () => {
     expect(seen).toEqual(["secret|Harbour talk"]);
   });
 
-  it("hides the user's text from prompt-note hooks and the draft from beforeSend", async () => {
+  it("hides the user's text and existing notes from prompt-note hooks and drafts without chat:read", async () => {
     const registry = new ExtensionRegistry();
     const seen: string[] = [];
     registry.register(
       makeExtension("t.blind", ["prompt:notes", "chat:write"], (ctx) => {
-        ctx.chatPipeline.transformPromptNotes((_n, c) => void seen.push(`notes:${c.userText}`));
+        ctx.chatPipeline.transformPromptNotes((notes, c) => {
+          seen.push(`notes:${notes.join(",")}|${c.userText}`);
+          return { append: ["existing note", "fresh note"] };
+        });
         ctx.chatPipeline.beforeSend((d) => void seen.push(`draft:${d.text}`));
       }),
     );
     await registry.start();
-    await registry.transformPromptNotes([], {
+    const outcome = await registry.transformPromptNotes(["existing note"], {
       chatId: "c", participantIds: [], isGroup: false, isRegeneration: false, userText: "private",
     });
     await registry.beforeSend({ chatId: "c", text: "private" });
-    expect(seen).toEqual(["notes:", "draft:"]);
+    expect(seen).toEqual(["notes:|", "draft:"]);
+    expect(outcome.added).toEqual(["fresh note"]);
   });
 });

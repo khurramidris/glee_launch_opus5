@@ -52,6 +52,16 @@ export function createExtensionStorage(
   adapter: StorageAdapter,
 ): ExtensionStorage {
   const prefix = extensionStoragePrefix(extensionId);
+  let writeChain: Promise<void> = Promise.resolve();
+
+  function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = writeChain.then(task, task);
+    writeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   function fullKey(key: string): string {
     if (key.length === 0 || key.length > STORAGE_LIMITS.maxKeyLength || !KEY_PATTERN.test(key)) {
@@ -74,23 +84,25 @@ export function createExtensionStorage(
         return undefined;
       }
     },
-    async set(key, value) {
-      const full = fullKey(key);
-      const serialized = JSON.stringify(value);
-      if (serialized === undefined) {
-        throw new Error("Storage values must be JSON-serializable.");
-      }
-      if (serialized.length > STORAGE_LIMITS.maxValueChars) {
-        throw new Error(`Storage values are limited to ${STORAGE_LIMITS.maxValueChars} characters.`);
-      }
-      const existing = await adapter.keys(prefix);
-      if (!existing.includes(full) && existing.length >= STORAGE_LIMITS.maxKeys) {
-        throw new Error(`Extensions may store at most ${STORAGE_LIMITS.maxKeys} keys.`);
-      }
-      await adapter.set(full, serialized);
+    set(key, value) {
+      return enqueueWrite(async () => {
+        const full = fullKey(key);
+        const serialized = JSON.stringify(value);
+        if (serialized === undefined) {
+          throw new Error("Storage values must be JSON-serializable.");
+        }
+        if (serialized.length > STORAGE_LIMITS.maxValueChars) {
+          throw new Error(`Storage values are limited to ${STORAGE_LIMITS.maxValueChars} characters.`);
+        }
+        const existing = await adapter.keys(prefix);
+        if (!existing.includes(full) && existing.length >= STORAGE_LIMITS.maxKeys) {
+          throw new Error(`Extensions may store at most ${STORAGE_LIMITS.maxKeys} keys.`);
+        }
+        await adapter.set(full, serialized);
+      });
     },
-    async remove(key) {
-      await adapter.remove(fullKey(key));
+    remove(key) {
+      return enqueueWrite(() => adapter.remove(fullKey(key)));
     },
     async keys() {
       return (await adapter.keys(prefix)).map((key) => key.slice(prefix.length));

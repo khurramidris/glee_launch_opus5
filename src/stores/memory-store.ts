@@ -60,6 +60,29 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function restoreRemovedItems(
+  views: Record<string, MemoryView>,
+  removedByView: Map<string, Array<{ index: number; item: MemoryItem }>>,
+): Record<string, MemoryView> {
+  return Object.fromEntries(
+    Object.entries(views).map(([key, view]) => {
+      const removed = removedByView.get(key);
+      if (!removed || removed.length === 0) {
+        return [key, view];
+      }
+      const nextItems = [...view.items];
+      const existingIds = new Set(nextItems.map((entry) => entry.id));
+      for (const { index, item } of removed) {
+        if (!existingIds.has(item.id)) {
+          nextItems.splice(Math.min(index, nextItems.length), 0, item);
+          existingIds.add(item.id);
+        }
+      }
+      return [key, { ...view, items: nextItems }];
+    }),
+  );
+}
+
 export const memoryStore = create<MemoryState>()((set, get) => ({
   views: {},
   revision: 0,
@@ -98,7 +121,13 @@ export const memoryStore = create<MemoryState>()((set, get) => ({
   },
 
   updateItem: async (id, patch, owner = {}) => {
-    const previous = get().views;
+    const previousByView = new Map<string, MemoryItem>();
+    for (const [key, view] of Object.entries(get().views)) {
+      const existing = view.items.find((item) => item.id === id);
+      if (existing) {
+        previousByView.set(key, existing);
+      }
+    }
     set((state) => ({
       views: mapViews(state.views, (items) =>
         items.map((item) => (item.id === id ? { ...item, ...patch } : item)),
@@ -117,33 +146,67 @@ export const memoryStore = create<MemoryState>()((set, get) => ({
       }
       return saved;
     } catch (error) {
-      set({ views: previous });
+      set((state) => ({
+        views: Object.fromEntries(
+          Object.entries(state.views).map(([key, view]) => {
+            const prior = previousByView.get(key);
+            if (!prior) {
+              return [key, view];
+            }
+            return [
+              key,
+              { ...view, items: view.items.map((item) => (item.id === id ? prior : item)) },
+            ];
+          }),
+        ),
+      }));
       throw error;
     }
   },
 
   deleteItem: async (id) => {
-    const previous = get().views;
+    const removedByView = new Map<string, Array<{ index: number; item: MemoryItem }>>();
+    for (const [key, view] of Object.entries(get().views)) {
+      const index = view.items.findIndex((item) => item.id === id);
+      if (index >= 0) {
+        removedByView.set(key, [{ index, item: view.items[index] }]);
+      }
+    }
     set((state) => ({
       views: mapViews(state.views, (items) => items.filter((item) => item.id !== id)),
     }));
     try {
       await api.deleteMemoryItem(id);
     } catch (error) {
-      set({ views: previous });
+      set((state) => ({
+        views: restoreRemovedItems(state.views, removedByView),
+      }));
       throw error;
     }
   },
 
   forget: async (target) => {
-    const previous = get().views;
+    const removedByView = new Map<string, Array<{ index: number; item: MemoryItem }>>();
+    for (const [key, view] of Object.entries(get().views)) {
+      const removed: Array<{ index: number; item: MemoryItem }> = [];
+      view.items.forEach((item, index) => {
+        if (matchesForget(item, target)) {
+          removed.push({ index, item });
+        }
+      });
+      if (removed.length > 0) {
+        removedByView.set(key, removed);
+      }
+    }
     set((state) => ({
       views: mapViews(state.views, (items) => items.filter((item) => !matchesForget(item, target))),
     }));
     try {
       return await api.deleteMemoryItemsFor(target);
     } catch (error) {
-      set({ views: previous });
+      set((state) => ({
+        views: restoreRemovedItems(state.views, removedByView),
+      }));
       throw error;
     }
   },

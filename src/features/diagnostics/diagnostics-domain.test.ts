@@ -180,4 +180,39 @@ describe("diagnostics-domain", () => {
       "2 healthy, 0 warnings, 0 errors",
     );
   });
+
+  it("redacts local user home paths from exported support summaries", () => {
+    const summary = buildRuntimeSupportSummary(
+      {
+        status: "error",
+        endpoint: "http://127.0.0.1:8080",
+        logFile: "C:\\Users\\Alice\\AppData\\Roaming\\glee\\logs\\llama.log",
+        error: "Failed reading /Users/alice/Models/model.gguf and /home/alice/data",
+      },
+      {
+        ...snapshot,
+        startup: {
+          ...snapshot.startup,
+          checks: [
+            {
+              key: "bin",
+              label: "Runtime",
+              status: "error",
+              detail: "Missing C:/Users/Alice/AppData/Local/glee/llama-server.exe",
+              required: true,
+              recoverable: true,
+            },
+          ],
+        },
+      },
+      "Phi",
+    );
+
+    expect(summary).not.toContain("Alice");
+    expect(summary).not.toContain("alice");
+    expect(summary).toContain("<USER_HOME>\\AppData\\Roaming\\glee\\logs\\llama.log");
+    expect(summary).toContain("<USER_HOME>/Models/model.gguf");
+    expect(summary).toContain("<USER_HOME>/data");
+    expect(summary).toContain("<USER_HOME>/AppData/Local/glee/llama-server.exe");
+  });
 });

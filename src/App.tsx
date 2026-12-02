@@ -1,7 +1,6 @@
 import {
   type CSSProperties,
   type FormEvent,
-  type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
   type UIEvent,
@@ -40,21 +39,24 @@ import {
   canExportCharacterCardAsPng,
   useCharacterManagement,
 } from "./features/characters/use-character-management";
+import {
+  CharacterAvatar,
+  themeForCharacter,
+  type CharacterTheme,
+} from "./features/characters/character-avatar";
 import { useCharacterPortrait } from "./features/characters/use-character-portrait";
 import { suggestUserRole } from "./features/characters/suggest-user-role";
 import { useContextMemory } from "./features/context/use-context-memory";
 import { useProfileManagement } from "./features/profile/use-profile-management";
 import { usePresetManagement } from "./features/presets/use-preset-management";
 import { useChatOrchestration } from "./features/chat/use-chat-orchestration";
-import {
-  isGenerationFailureContent,
-} from "./features/chat/generation-failure";
-import { GenerationFailureEvent } from "./features/chat/generation-failure-event";
-import { nextStreamingTextFrame } from "./features/chat/streaming-presentation";
+import { isGenerationFailureContent } from "./features/chat/generation-failure";
 import { resolveReplyPresentation } from "./features/chat/reply-presentation";
+import { ChatComposer } from "./features/chat/chat-composer";
+import { ChatMessageFeed } from "./features/chat/chat-message-feed";
 import { useCommandPalette } from "./features/command-palette/use-command-palette";
 import { useDiagnostics } from "./features/diagnostics/use-diagnostics";
-import { GleeIcon, type GleeIconName } from "./components/glee-icon";
+import { GleeIcon, IconLabel } from "./components/glee-icon";
 import {
   THEME_OPTIONS,
   applyTheme,
@@ -71,18 +73,12 @@ import { emptyMemory, normalizeError, sortChatsByRecent } from "./features/app/a
 import { MemoryManager } from "./features/memory/memory-manager";
 import { useMemoryItems } from "./features/memory/use-memory-items";
 import { PersonaManager } from "./features/personas/persona-manager";
-import { PersonaPicker } from "./features/personas/persona-picker";
 import { SetupBanner } from "./features/bootstrap/setup-banner";
 import { UpdateBanner } from "./features/updates/update-banner";
 import { UpdateSettingsSection } from "./features/updates/update-settings-section";
 import { useUpdates } from "./features/updates/use-updates";
 import { useResourceSetup } from "./features/bootstrap/use-resource-setup";
-import { GroupReplyControls } from "./features/chat/group-reply-controls";
-import {
-  ComposerExtensionTools,
-  ExtensionSettings,
-  MessageExtensionActions,
-} from "./features/extensions/extension-slots";
+import { ExtensionSettings } from "./features/extensions/extension-slots";
 import { useRegisteredCommands } from "./extensions/react";
 import { usePersonas } from "./features/personas/use-personas";
 import {
@@ -111,21 +107,10 @@ const FALLBACK_RUNTIME_STATE: RuntimeState = {
   endpoint: "http://127.0.0.1:8080",
 };
 
-const CHARACTER_COLORS = [
-  { accent: "#F472B6", light: "#FDF2F8", border: "#FBCFE8" },
-  { accent: "#3B82F6", light: "#EFF6FF", border: "#BFDBFE" },
-  { accent: "#8B5CF6", light: "#F5F3FF", border: "#DDD6FE" },
-  { accent: "#F97316", light: "#FFF7ED", border: "#FED7AA" },
-  { accent: "#14B8A6", light: "#F0FDFA", border: "#99F6E4" },
-  { accent: "#22C55E", light: "#F0FDF4", border: "#BBF7D0" },
-];
-
-const CHARACTER_EMOJIS = ["🌸", "🧠", "🎨", "🚀", "⚡", "🌿", "🎭", "🔥"];
 const SAFE_RUNTIME_CONTEXT_SIZE = 8192;
 
 type LibraryTab = "characters" | "chats";
 type WorkspaceMode = "hub" | "character" | "chat";
-type CharacterTheme = { accent: string; light: string; border: string; emoji: string };
 
 const CharacterEditorPanel = lazy(() =>
   import("./features/characters/character-editor-panel").then((module) => ({
@@ -137,23 +122,6 @@ const DiagnosticsWorkspace = lazy(() =>
     default: module.DiagnosticsWorkspace,
   })),
 );
-
-function IconLabel({
-  icon,
-  children,
-  size = 15,
-}: {
-  icon: GleeIconName;
-  children: ReactNode;
-  size?: number;
-}) {
-  return (
-    <span className="glee-icon-label">
-      <GleeIcon name={icon} size={size} />
-      <span>{children}</span>
-    </span>
-  );
-}
 
 function dedupeIds(ids: string[]): string[] {
   return dedupeIdsCore(ids);
@@ -210,26 +178,12 @@ function modelDownloadProgressText(progress: ModelDownloadProgress): string {
   return `${attempt}${progress.phase === "starting" ? "Starting" : "Downloading"} ${progress.fileName}: ${downloaded}${total}.`;
 }
 
-function hashIndex(value: string, mod: number): number {
-  let hash = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    hash = (hash * 31 + value.charCodeAt(i)) >>> 0;
-  }
-  return mod === 0 ? 0 : hash % mod;
-}
-
 function normalizeDraftList(value: string): string {
   return value
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean)
     .join(", ");
-}
-
-function themeForCharacter(characterId: string): CharacterTheme {
-  const color = CHARACTER_COLORS[hashIndex(characterId, CHARACTER_COLORS.length)];
-  const emoji = CHARACTER_EMOJIS[hashIndex(`${characterId}-emoji`, CHARACTER_EMOJIS.length)];
-  return { ...color, emoji };
 }
 
 function displayTime(iso: string): string {
@@ -244,97 +198,6 @@ function displayDate(iso: string): string {
     return "Unknown";
   }
   return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
-}
-
-function renderMessageContent(
-  content: string,
-  _role: "assistant" | "user",
-  _keyPrefix: string,
-  _speakerName?: string,
-): ReactNode {
-  return <div className="bubble-content">{content}</div>;
-}
-
-function SmoothStreamingContent({
-  content,
-  onDisplayedContentChange,
-  typingDotsStyle,
-}: {
-  content: string;
-  onDisplayedContentChange: () => void;
-  typingDotsStyle?: CSSProperties;
-}): ReactNode {
-  const [displayedContent, setDisplayedContent] = useState("");
-  const targetContentRef = useRef(content);
-  const displayedContentRef = useRef("");
-  const onDisplayedContentChangeRef = useRef(onDisplayedContentChange);
-
-  useEffect(() => {
-    onDisplayedContentChangeRef.current = onDisplayedContentChange;
-  }, [onDisplayedContentChange]);
-
-  useEffect(() => {
-    if (!content.trim() && displayedContentRef.current) {
-      return;
-    }
-    targetContentRef.current = content;
-    if (!content.startsWith(displayedContentRef.current)) {
-      displayedContentRef.current = content;
-      setDisplayedContent(content);
-    }
-  }, [content]);
-
-  useEffect(() => {
-    const reducedMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    let timeoutId = 0;
-
-    const revealNextFrame = () => {
-      const target = targetContentRef.current;
-      const current = displayedContentRef.current;
-      const next = reducedMotion
-        ? target
-        : nextStreamingTextFrame(current, target);
-
-      if (next !== current) {
-        displayedContentRef.current = next;
-        setDisplayedContent(next);
-        window.requestAnimationFrame(() => {
-          onDisplayedContentChangeRef.current();
-        });
-      }
-
-      timeoutId = window.setTimeout(
-        revealNextFrame,
-        next === target ? 48 : 24,
-      );
-    };
-
-    revealNextFrame();
-    return () => window.clearTimeout(timeoutId);
-  }, []);
-
-  if (!displayedContent.trim()) {
-    return (
-      <div
-        className="typing-dots"
-        style={typingDotsStyle}
-        role="status"
-        aria-label="Character is thinking"
-      >
-        <span aria-hidden="true" />
-        <span aria-hidden="true" />
-        <span aria-hidden="true" />
-      </div>
-    );
-  }
-
-  return (
-    <div className="bubble-content streaming-content" aria-live="off">
-      {displayedContent}
-    </div>
-  );
 }
 
 function runtimeStatusText(runtime: RuntimeState): string {
@@ -461,36 +324,6 @@ function initialsForName(name?: string): string {
 
 function fileBaseName(path?: string): string {
   return path?.split(/[/\\]/).pop() || "";
-}
-
-function CharacterAvatar({
-  character,
-  theme,
-  className = "",
-  style,
-}: {
-  character?: Character;
-  theme: CharacterTheme;
-  className?: string;
-  style?: CSSProperties;
-}) {
-  const portraitSrc = useCharacterPortrait(character?.avatar);
-  const vars = {
-    "--accent": theme.accent,
-    "--accent-light": theme.light,
-    "--accent-border": theme.border,
-    ...style,
-  } as CSSProperties;
-
-  return (
-    <div className={`char-avatar${className ? ` ${className}` : ""}`} style={vars}>
-      {portraitSrc ? (
-        <img src={portraitSrc} alt={character?.name ? `${character.name} portrait` : "Character portrait"} />
-      ) : (
-        <span>{theme.emoji}</span>
-      )}
-    </div>
-  );
 }
 
 function CharacterCardPortrait({
@@ -686,7 +519,6 @@ export default function App() {
     activeChatId,
     messagesByChat,
     participantsByChat,
-    composerInput,
     replyStateByChat,
     streamingByChat,
     editingMessageId,
@@ -699,7 +531,6 @@ export default function App() {
     creatingGroup,
     setChats,
     setActiveChatId,
-    setComposerInput,
     setMessagesByChat,
     setParticipantsByChat,
     setMemoryByChat,
@@ -791,6 +622,9 @@ export default function App() {
   const [responderChoiceByChat, setResponderChoiceByChat] = useState<Record<string, string[]>>({});
   const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameCancelledRef = useRef(false);
+  const lastGroupSyncKeyRef = useRef("");
   const [firstRunSetupActive, setFirstRunSetupActive] = useState(false);
   const [firstRunSetupDismissed, setFirstRunSetupDismissed] = useState(false);
   const [groupEditTitle, setGroupEditTitle] = useState("");
@@ -828,7 +662,7 @@ export default function App() {
   );
   const resourceSetup = useResourceSetup(async () => {
     await onRefreshModelLibrary();
-  });
+  }, booting);
   const onChangePerformanceMode = useCallback(
     async (mode: RuntimePerformanceMode) => {
       await onSetPerformanceMode(mode);
@@ -977,10 +811,16 @@ export default function App() {
 
   useEffect(() => {
     if (!activeChat || !groupChatActive) {
+      lastGroupSyncKeyRef.current = "";
       setGroupEditTitle("");
       setGroupEditSelection([]);
       return;
     }
+    const syncKey = `${activeChat.id}|${activeChat.title}|${participantIds.join(",")}`;
+    if (lastGroupSyncKeyRef.current === syncKey) {
+      return;
+    }
+    lastGroupSyncKeyRef.current = syncKey;
     setGroupEditTitle(activeChat.title);
     setGroupEditSelection(participantIds);
   }, [activeChat, groupChatActive, participantIds]);
@@ -1091,7 +931,7 @@ export default function App() {
     const frame = window.requestAnimationFrame(() => {
       const modal = document.querySelector<HTMLElement>(selector);
       const firstFocusable = modal?.querySelector<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
+        'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [href], [tabindex]:not([tabindex="-1"])',
       );
       (firstFocusable ?? modal)?.focus();
     });
@@ -1106,7 +946,7 @@ export default function App() {
       }
       const focusable = Array.from(
         modal.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [href], [tabindex]:not([tabindex="-1"])',
         ),
       ).filter((element): element is HTMLElement => !element.hidden && element.getClientRects().length > 0);
       if (focusable.length === 0) {
@@ -1199,151 +1039,32 @@ export default function App() {
     detailScrollRef.current?.scrollTo({ top: 0, behavior: "auto" });
   }, [activeChatId, detailLeadCharacter?.id, detailTab, shellMode]);
 
+  const escapeHandlersRef = useRef({
+    requestCloseCharacterEditor: () => undefined as void,
+    closeGroupBuilder: () => undefined as void,
+    closeProfileEditor: () => undefined as unknown as Promise<void>,
+  });
+
+  const messageFeedActionsRef = useRef({
+    saveEdited: (_message: ChatMessage) => undefined as unknown as Promise<void>,
+    deleteMsg: (_message: ChatMessage) => undefined as unknown as Promise<void>,
+    exportChat: () => undefined as unknown as Promise<void>,
+  });
+
+  const onSaveEditedMessageStable = useCallback(
+    (message: ChatMessage) => void messageFeedActionsRef.current.saveEdited(message),
+    [],
+  );
+  const onDeleteMessageStable = useCallback(
+    (message: ChatMessage) => void messageFeedActionsRef.current.deleteMsg(message),
+    [],
+  );
+  const onExportChatStable = useCallback(
+    () => void messageFeedActionsRef.current.exportChat(),
+    [],
+  );
+
   const extensionCommands = useRegisteredCommands();
-  const commandActions: CommandAction[] = (() => {
-    const actions: CommandAction[] = [
-      {
-        id: 'import-card',
-        label: 'Import Character Card',
-        hint: 'PNG or JSON card',
-        run: () => onImportCharacterCard(),
-      },
-      {
-        id: 'new-character',
-        label: 'New Character',
-        hint: 'Open Character Studio',
-        run: () => startCreateCharacter(),
-      },
-      {
-        id: 'new-chat',
-        label: 'New Chat',
-        hint: 'Create direct chat',
-        run: () => {
-          if (activeCharacter) {
-            void onStartConversation(activeCharacter);
-          }
-        },
-      },
-      {
-        id: 'refresh-memory',
-        label: 'Refresh Memory',
-        hint: 'Recompute summary and facts',
-        run: () => onRefreshMemory(),
-      },
-      {
-        id: 'new-context',
-        label: 'New Context Entry',
-        hint: 'Add lorebook context',
-        run: () => {
-          setDetailTab('memory');
-          setContextDraft(createEmptyContextDraft());
-        },
-      },
-      {
-        id: 'export-chat',
-        label: 'Export Chat',
-        hint: 'Download JSON + Markdown',
-        run: () => onExportChat(),
-      },
-      {
-        id: 'open-profile',
-        label: 'Open Profile',
-        hint: 'Edit your default identity',
-        run: () => {
-          setSettingsOpen(false);
-          setProfileOpen(true);
-        },
-      },
-      {
-        id: 'open-settings',
-        label: 'Open Settings',
-        hint: 'Privacy, appearance, data, and recovery',
-        run: () => {
-          setProfileOpen(false);
-          setSettingsOpen(true);
-        },
-      },
-      {
-        id: 'open-diagnostics',
-        label: 'Open Diagnostics',
-        hint: 'Inspect health and recovery state',
-        run: () => onOpenDiagnosticsWorkspace(),
-      },
-      {
-        id: 'export-diagnostics',
-        label: 'Export Diagnostics',
-        hint: 'Write support bundle to disk',
-        run: () => onExportDiagnostics(),
-      },
-      {
-        id: 'backup-database',
-        label: 'Backup Database',
-        hint: 'Create a local DB backup',
-        run: () => onBackupDatabase(),
-      },
-    ];
-
-    actions.unshift(
-      {
-        id: 'import-model',
-        label: 'Add AI Model File',
-        hint: 'Load a .gguf model from disk',
-        run: () => onImportModel(),
-      },
-      {
-        id: 'start-runtime',
-        label: 'Resume AI',
-        hint: 'Start the local AI',
-        run: () => onStartRuntime(),
-      },
-      {
-        id: 'stop-runtime',
-        label: 'Pause AI',
-        hint: 'Stop the local AI and free memory',
-        run: () => onStopRuntime(),
-      },
-    );
-
-    if (activeChat) {
-      actions.push({
-        id: 'stop-generation',
-        label: 'Stop Generation',
-        hint: 'Abort current response',
-        run: () => onStopGeneration(),
-      });
-    }
-    if (latestAssistantMessage) {
-      actions.push({
-        id: 'regenerate-last-assistant',
-        label: 'Regenerate Last Reply',
-        hint: 'Try the most recent assistant message again',
-        run: () => onRegenerateAssistantMessage(latestAssistantMessage),
-      });
-    }
-    if (latestMessage) {
-      actions.push({
-        id: 'branch-chat',
-        label: 'Branch from Current Message',
-        hint: 'Create a new branch chat',
-        run: () => onBranchFromMessage(latestMessage),
-      });
-    }
-    if (latestUserMessage) {
-      actions.push({
-        id: 'edit-last-user',
-        label: 'Edit Last User Message',
-        hint: 'Refine previous prompt',
-        run: () => onStartEditUserMessage(latestUserMessage),
-      });
-    }
-    return [...actions, ...extensionCommands];
-  })();
-
-  const {
-    commandInputRef,
-    filteredCommands,
-    runCommand: onRunCommand,
-  } = useCommandPalette(commandActions);
 
   useEffect(() => {
     const frameId = window.requestAnimationFrame(pinMessageFeedToEnd);
@@ -1399,7 +1120,11 @@ export default function App() {
         void syncMaximized();
       })
       .then((dispose) => {
-        unlisten = dispose;
+        if (!active) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
       })
       .catch(() => {
         // Ignore listener failures; controls will still work.
@@ -1484,23 +1209,24 @@ export default function App() {
 
   useEffect(() => {
     if (
-      !settingsOpen &&
-      !profileOpen &&
-      !showFirstRunOnboarding &&
-      !groupBuilderOpen &&
-      !editorMode &&
-      !characterProfileOpen
+      commandPaletteOpen ||
+      (!settingsOpen &&
+        !profileOpen &&
+        !showFirstRunOnboarding &&
+        !groupBuilderOpen &&
+        !editorMode &&
+        !characterProfileOpen)
     ) {
       return;
     }
     function onKeyDown(event: globalThis.KeyboardEvent): void {
       if (event.key === "Escape") {
         if (editorMode) {
-          requestCloseCharacterEditor();
+          escapeHandlersRef.current.requestCloseCharacterEditor();
           return;
         }
         if (groupBuilderOpen) {
-          closeGroupBuilder();
+          escapeHandlersRef.current.closeGroupBuilder();
           return;
         }
         if (characterProfileOpen) {
@@ -1508,7 +1234,7 @@ export default function App() {
           return;
         }
         if (profileOpen) {
-          void closeProfileEditor();
+          void escapeHandlersRef.current.closeProfileEditor();
           return;
         }
         setSettingsOpen(false);
@@ -1517,7 +1243,29 @@ export default function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [
+    characterProfileOpen,
+    commandPaletteOpen,
+    editorMode,
+    groupBuilderOpen,
+    profileOpen,
+    settingsOpen,
+    showFirstRunOnboarding,
+  ]);
+
+  useEffect(() => {
+    if (!renamingChatId) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const node = renameInputRef.current;
+      if (node && document.activeElement !== node) {
+        node.focus();
+        node.select();
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [renamingChatId]);
 
   useEffect(() => {
     if (!booting) {
@@ -1734,21 +1482,14 @@ export default function App() {
     }));
   }
 
-  async function sendWithResponderChoice(): Promise<void> {
+  const sendWithResponderChoice = useCallback(async (): Promise<void> => {
     const chosen = activeChatId ? responderChoiceByChat[activeChatId] ?? [] : [];
     if (activeChatId && chosen.length > 0) {
       // The choice applies to one message; the next one goes back to automatic.
       setResponderChoiceByChat((prev) => ({ ...prev, [activeChatId]: [] }));
     }
     await onSendMessage(undefined, chosen.length > 0 ? { responderIds: chosen } : undefined);
-  }
-
-  function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault();
-      void sendWithResponderChoice();
-    }
-  }
+  }, [activeChatId, onSendMessage, responderChoiceByChat]);
 
   async function onMinimizeWindow(): Promise<void> {
     try {
@@ -1848,7 +1589,7 @@ export default function App() {
     }
   }
 
-  function onOpenDiagnosticsWorkspace(): void {
+  const onOpenDiagnosticsWorkspace = useCallback((): void => {
     if (workspaceMode === "character") {
       setWorkspaceMode(activeChatId ? "chat" : "hub");
     }
@@ -1858,7 +1599,7 @@ export default function App() {
     if (showFirstRunOnboarding) {
       setFirstRunSetupDismissed(true);
     }
-  }
+  }, [activeChatId, setDetailTab, showFirstRunOnboarding, workspaceMode]);
 
   async function onCopyRuntimeSupportSummary(): Promise<void> {
     await copyTextToClipboard(
@@ -1911,17 +1652,17 @@ export default function App() {
     setCharacterProfileOpen(true);
   }
 
-  async function onStartConversation(
-    character: Character,
-    openingMessage?: string,
-  ): Promise<void> {
-    setCharacterProfileOpen(false);
-    setLibraryTab("chats");
-    setActiveCharacterId(character.id);
-    await onCreateChat(character, openingMessage);
-    setWorkspaceMode("chat");
-    setDetailTab("overview");
-  }
+  const onStartConversation = useCallback(
+    async (character: Character, openingMessage?: string): Promise<void> => {
+      setCharacterProfileOpen(false);
+      setLibraryTab("chats");
+      setActiveCharacterId(character.id);
+      await onCreateChat(character, openingMessage);
+      setWorkspaceMode("chat");
+      setDetailTab("overview");
+    },
+    [onCreateChat, setActiveCharacterId, setDetailTab],
+  );
 
   function onOpenChatWorkspace(chat: ChatSummary): void {
     setCharacterProfileOpen(false);
@@ -1973,6 +1714,15 @@ export default function App() {
     setDeletingCharacterId(character.id);
     try {
       setOpenCharacterMenuId(null);
+      for (const chat of chats) {
+        if (
+          chat.characterId === character.id ||
+          chat.participantIds.includes(character.id) ||
+          (participantsByChat[chat.id] ?? []).includes(character.id)
+        ) {
+          cancelChatWork(chat.id);
+        }
+      }
       const deleted = await onDeleteCharacter(character);
       if (!deleted) {
         return;
@@ -2016,6 +1766,7 @@ export default function App() {
 
     setDeletingChatId(chat.id);
     try {
+      cancelChatWork(chat.id);
       setOpenChatMenuId(null);
       await deleteChatApi(chat.id);
       const remainingChats = chats.filter((entry) => entry.id !== chat.id);
@@ -2099,12 +1850,18 @@ export default function App() {
   }
 
   function onStartRenameChat(chat: ChatSummary): void {
+    renameCancelledRef.current = false;
     setOpenChatMenuId(null);
     setRenameDraft(chat.title);
     setRenamingChatId(chat.id);
   }
 
   async function onSaveChatRename(chat: ChatSummary): Promise<void> {
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      setRenamingChatId(null);
+      return;
+    }
     const title = renameDraft.trim();
     setRenamingChatId(null);
     if (!title || title === chat.title) {
@@ -2174,6 +1931,204 @@ export default function App() {
       setClearingChatId(null);
     }
   }
+
+  const commandActions: CommandAction[] = useMemo(() => {
+    const actions: CommandAction[] = [
+      {
+        id: 'import-model',
+        label: 'Add AI Model File',
+        hint: 'Load a .gguf model from disk',
+        run: () => onImportModel(),
+      },
+      {
+        id: 'start-runtime',
+        label: 'Resume AI',
+        hint: 'Start the local AI',
+        run: () => onStartRuntime(),
+      },
+      {
+        id: 'stop-runtime',
+        label: 'Pause AI',
+        hint: 'Stop the local AI and free memory',
+        run: () => onStopRuntime(),
+      },
+      {
+        id: 'import-card',
+        label: 'Import Character Card',
+        hint: 'PNG or JSON card',
+        run: () => onImportCharacterCard(),
+      },
+      {
+        id: 'new-character',
+        label: 'New Character',
+        hint: 'Open Character Studio',
+        run: () => startCreateCharacter(),
+      },
+      {
+        id: 'new-chat',
+        label: 'New Chat',
+        hint: 'Create direct chat',
+        run: () => {
+          if (activeCharacter) {
+            void onStartConversation(activeCharacter);
+          }
+        },
+      },
+      {
+        id: 'refresh-memory',
+        label: 'Refresh Memory',
+        hint: 'Recompute summary and facts',
+        run: () => onRefreshMemory(),
+      },
+      {
+        id: 'new-context',
+        label: 'New Context Entry',
+        hint: 'Add lorebook context',
+        run: () => {
+          setDetailTab('memory');
+          setContextDraft(createEmptyContextDraft());
+        },
+      },
+      {
+        id: 'export-chat',
+        label: 'Export Chat',
+        hint: 'Download JSON + Markdown',
+        run: () => onExportChat(),
+      },
+      {
+        id: 'open-profile',
+        label: 'Open Profile',
+        hint: 'Edit your default identity',
+        run: () => {
+          setSettingsOpen(false);
+          setProfileOpen(true);
+        },
+      },
+      {
+        id: 'open-settings',
+        label: 'Open Settings',
+        hint: 'Privacy, appearance, data, and recovery',
+        run: () => {
+          setProfileOpen(false);
+          setSettingsOpen(true);
+        },
+      },
+      {
+        id: 'open-diagnostics',
+        label: 'Open Diagnostics',
+        hint: 'Inspect health and recovery state',
+        run: () => onOpenDiagnosticsWorkspace(),
+      },
+      {
+        id: 'export-diagnostics',
+        label: 'Export Diagnostics',
+        hint: 'Write support bundle to disk',
+        run: () => onExportDiagnostics(),
+      },
+      {
+        id: 'backup-database',
+        label: 'Backup Database',
+        hint: 'Create a local DB backup',
+        run: () => onBackupDatabase(),
+      },
+    ];
+
+    if (activeChat) {
+      actions.push({
+        id: 'stop-generation',
+        label: 'Stop Generation',
+        hint: 'Abort current response',
+        run: () => onStopGeneration(),
+      });
+    }
+    if (latestAssistantMessage) {
+      actions.push({
+        id: 'regenerate-last-assistant',
+        label: 'Regenerate Last Reply',
+        hint: 'Try the most recent assistant message again',
+        run: () => onRegenerateAssistantMessage(latestAssistantMessage),
+      });
+    }
+    if (latestMessage) {
+      actions.push({
+        id: 'branch-chat',
+        label: 'Branch from Current Message',
+        hint: 'Create a new branch chat',
+        run: () => onBranchFromMessage(latestMessage),
+      });
+    }
+    if (latestUserMessage) {
+      actions.push({
+        id: 'edit-last-user',
+        label: 'Edit Last User Message',
+        hint: 'Refine previous prompt',
+        run: () => onStartEditUserMessage(latestUserMessage),
+      });
+    }
+    return [...actions, ...extensionCommands];
+  }, [
+    activeCharacter,
+    activeChat,
+    extensionCommands,
+    latestAssistantMessage,
+    latestMessage,
+    latestUserMessage,
+    onBackupDatabase,
+    onBranchFromMessage,
+    onExportChat,
+    onExportDiagnostics,
+    onImportCharacterCard,
+    onImportModel,
+    onOpenDiagnosticsWorkspace,
+    onRefreshMemory,
+    onRegenerateAssistantMessage,
+    onStartConversation,
+    onStartEditUserMessage,
+    onStartRuntime,
+    onStopGeneration,
+    onStopRuntime,
+    setContextDraft,
+    setDetailTab,
+    startCreateCharacter,
+  ]);
+
+  const {
+    commandInputRef,
+    filteredCommands,
+    runCommand: onRunCommand,
+  } = useCommandPalette(commandActions);
+
+  useEffect(() => {
+    escapeHandlersRef.current = {
+      requestCloseCharacterEditor,
+      closeGroupBuilder,
+      closeProfileEditor,
+    };
+    messageFeedActionsRef.current = {
+      saveEdited: onSaveEditedMessageClick,
+      deleteMsg: onDeleteMessageClick,
+      exportChat: onExportChat,
+    };
+  });
+
+  const handleChangeResponderChoice = useCallback(
+    (ids: string[]) => {
+      if (!activeChatId) {
+        return;
+      }
+      setResponderChoiceByChat((prev) => ({ ...prev, [activeChatId]: ids }));
+    },
+    [activeChatId],
+  );
+
+  const handleSelectPersona = useCallback(
+    (personaId: string | null) => {
+      if (activeChatId) {
+        void choosePersonaForChat(activeChatId, personaId);
+      }
+    },
+    [activeChatId, choosePersonaForChat],
+  );
 
   if (booting) {
     return null;
@@ -2490,25 +2445,22 @@ export default function App() {
                       <div className={`panel-row chat-row${chat.id === activeChatId ? " active" : ""}`}>
                         <CharacterAvatar character={leadCharacter} theme={leadTheme} className="chat-row-avatar" />
                         <input
+                          ref={renameInputRef}
                           className="search-input chat-rename-input"
                           aria-label="Chat name"
                           value={renameDraft}
                           maxLength={120}
-                          ref={(node) => {
-                            if (node && document.activeElement !== node) {
-                              node.focus();
-                              node.select();
-                            }
-                          }}
                           onChange={(event) => setRenameDraft(event.target.value)}
                           onBlur={() => void onSaveChatRename(chat)}
                           onKeyDown={(event) => {
                             if (event.key === "Enter") {
                               event.preventDefault();
+                              renameCancelledRef.current = false;
                               event.currentTarget.blur();
                             } else if (event.key === "Escape") {
                               event.preventDefault();
-                              setRenameDraft(chat.title);
+                              renameCancelledRef.current = true;
+                              setRenamingChatId(null);
                               event.currentTarget.blur();
                             }
                           }}
@@ -2876,268 +2828,60 @@ export default function App() {
               {notice && <div className={`notice ${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"} aria-live={notice.kind === "error" ? "assertive" : "polite"}>{notice.message}</div>}
             </div>
 
-            <section
-              ref={messageFeedRef}
-              className="message-feed"
-              onScroll={(event) => {
-                const feed = event.currentTarget;
-                const distanceFromBottom =
-                  feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-                streamScrollPinnedRef.current = distanceFromBottom < 96;
-              }}
-            >
-              {(currentMessages.length > 0 || replyPresentation) && <div className="day-divider">{currentMessages[0] ? displayDate(currentMessages[0].createdAt) : "Today"}</div>}
-              {currentMessages.length === 0 && !replyPresentation && (
-                <div className="feed-empty">
-                  <div className="feed-empty-card">
-                    <span className="feed-empty-eyebrow">Conversation</span>
-                    <h3>No messages yet</h3>
-                    <p>Start chatting to bring this character into the scene.</p>
-                  </div>
-                </div>
-              )}
+            <ChatMessageFeed
+              messageFeedRef={messageFeedRef}
+              endRef={endRef}
+              streamScrollPinnedRef={streamScrollPinnedRef}
+              activeChat={activeChat}
+              activeChatId={activeChatId}
+              groupChatActive={groupChatActive}
+              participantIds={participantIds}
+              activeCharacter={activeCharacter}
+              activeParticipants={activeParticipants}
+              charMap={charMap}
+              currentMessages={currentMessages}
+              replyPresentation={replyPresentation}
+              streaming={streaming}
+              editingMessageId={editingMessageId}
+              editingMessageDraft={editingMessageDraft}
+              messageActionBusyId={messageActionBusyId}
+              sending={sending}
+              generating={generating}
+              activeVars={activeVars}
+              onChangeEditingDraft={setEditingMessageDraft}
+              onSaveEditedMessage={onSaveEditedMessageStable}
+              onCancelEditMessage={onCancelEditUserMessage}
+              onStartEditMessage={onStartEditUserMessage}
+              onRegenerateMessage={onRegenerateAssistantMessage}
+              onBranchMessage={onBranchFromMessage}
+              onDeleteMessage={onDeleteMessageStable}
+              onExportChat={onExportChatStable}
+              onPinToEnd={pinMessageFeedToEnd}
+            />
 
-              {currentMessages.map((message, index) => {
-                const isUser = message.role === "user";
-                const isFailureEvent =
-                  !isUser && isGenerationFailureContent(message.content);
-                const isBusy = messageActionBusyId === message.id;
-                if (isFailureEvent) {
-                  return (
-                    <GenerationFailureEvent
-                      key={message.id}
-                      message={message}
-                      timeLabel={displayTime(message.createdAt)}
-                      busy={isBusy}
-                      sending={sending}
-                      onRetry={() => void onRegenerateAssistantMessage(message)}
-                      onBranch={() => void onBranchFromMessage(message)}
-                    />
-                  );
-                }
-                const speaker = message.speakerCharacterId ? charMap.get(message.speakerCharacterId) : (activeParticipants[0] ?? activeCharacter);
-                const theme = themeForCharacter(speaker?.id ?? "assistant");
-                const isLastMessage = index === currentMessages.length - 1;
-                const isEditing = editingMessageId === message.id;
-                const targetedStreaming =
-                  !isUser && streaming?.targetMessageId === message.id ? streaming : null;
-                return (
-                  <article key={message.id} className={`bubble${isUser ? " user" : " assistant"}${isBusy ? " busy" : ""}`}>
-                    {!isUser && <CharacterAvatar character={speaker} theme={theme} className="bubble-avatar" />}
-                    <div className="bubble-inner">
-                      <header>
-                        <span>{isUser ? "You" : textOr(speaker?.name, "Assistant")}</span>
-                        <time>{displayTime(message.createdAt)}</time>
-                      </header>
-                      {isEditing ? (
-                        <div className="bubble-edit-wrap">
-                          <textarea
-                            className="bubble-edit-input"
-                            value={editingMessageDraft}
-                            onChange={(event) => setEditingMessageDraft(event.target.value)}
-                            rows={3}
-                          />
-                          <div className="bubble-tools">
-                            <button
-                              type="button"
-                              className="ghost"
-                              disabled={isBusy}
-                              onClick={() => void onSaveEditedMessageClick(message)}
-                            >
-                              {isBusy ? "Saving..." : "Save"}
-                            </button>
-                            <button
-                              type="button"
-                              className="ghost"
-                              disabled={isBusy}
-                              onClick={() => onCancelEditUserMessage()}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      ) : targetedStreaming ? (
-                        <SmoothStreamingContent
-                          content={targetedStreaming.content}
-                          typingDotsStyle={activeVars}
-                          onDisplayedContentChange={() => {
-                            if (streamScrollPinnedRef.current) {
-                              pinMessageFeedToEnd();
-                            }
-                          }}
-                        />
-                      ) : (
-                        renderMessageContent(
-                          message.content,
-                          isUser ? "user" : "assistant",
-                          message.id,
-                          isUser ? undefined : speaker?.name,
-                        )
-                      )}
-                      {!isEditing && (
-                        <div className="bubble-tools">
-                          <button
-                            type="button"
-                            className="ghost"
-                            disabled={isBusy || sending || generating}
-                            onClick={() => onStartEditUserMessage(message)}
-                          >
-                            <IconLabel icon="edit" size={13}>Edit</IconLabel>
-                          </button>
-                          {!isUser && (
-                            isLastMessage && (
-                              <button
-                                type="button"
-                                className="ghost"
-                                disabled={isBusy || sending}
-                                onClick={() => void onRegenerateAssistantMessage(message)}
-                              >
-                                <IconLabel icon="regenerate" size={13}>{isBusy ? "Regenerating..." : "Regenerate"}</IconLabel>
-                              </button>
-                            )
-                          )}
-                          <button
-                            type="button"
-                            className="ghost"
-                            disabled={isBusy || sending}
-                            onClick={() => void onBranchFromMessage(message)}
-                          >
-                            <IconLabel icon="branch" size={13}>Branch</IconLabel>
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost"
-                            disabled={isBusy || sending || generating}
-                            onClick={() => void onDeleteMessageClick(message)}
-                          >
-                            <IconLabel icon="delete" size={13}>Delete</IconLabel>
-                          </button>
-                          {activeChat && (
-                            <MessageExtensionActions
-                              message={{
-                                id: message.id,
-                                chatId: message.chatId,
-                                role: message.role,
-                                content: message.content,
-                                speakerCharacterId: message.speakerCharacterId,
-                                createdAt: message.createdAt,
-                              }}
-                              chat={{
-                                id: activeChat.id,
-                                title: activeChat.title,
-                                mode: groupChatActive ? "group" : "single",
-                                characterId: activeChat.characterId ?? undefined,
-                                participantIds,
-                              }}
-                            />
-                          )}
-                          {isLastMessage && (
-                            <button
-                              type="button"
-                              className="ghost"
-                              disabled={sending}
-                              onClick={() => void onExportChat()}
-                            >
-                              <IconLabel icon="export" size={13}>Export chat</IconLabel>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-
-              {replyPresentation && !replyPresentation.targetMessageId && (
-                <article
-                  key={`stream-${activeChatId ?? "chat"}-${replyPresentation.speakerCharacterId ?? "assistant"}`}
-                  className="bubble assistant streaming"
-                >
-                  <CharacterAvatar
-                    character={charMap.get(replyPresentation.speakerCharacterId ?? "") ?? activeParticipants[0] ?? activeCharacter}
-                    theme={themeForCharacter(replyPresentation.speakerCharacterId ?? "assistant")}
-                    className="bubble-avatar"
-                    style={activeVars}
-                  />
-                  <div className="bubble-inner">
-                    <header>
-                      <span>{textOr(charMap.get(replyPresentation.speakerCharacterId ?? "")?.name, "Assistant")}</span>
-                      <time>now</time>
-                    </header>
-                    <SmoothStreamingContent
-                      content={replyPresentation.content}
-                      typingDotsStyle={activeVars}
-                      onDisplayedContentChange={() => {
-                        if (streamScrollPinnedRef.current) {
-                          pinMessageFeedToEnd();
-                        }
-                      }}
-                    />
-                  </div>
-                </article>
-              )}
-              <div ref={endRef} />
-            </section>
-
-            <form
-              className="composer-box"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void sendWithResponderChoice();
-              }}
-            >
-              <ComposerExtensionTools />
-              {groupChatActive && activeChatId && (
-                <GroupReplyControls
-                  participants={activeParticipants.map((character) => ({
-                    id: character.id,
-                    name: character.name,
-                  }))}
-                  selectedIds={responderChoiceByChat[activeChatId] ?? []}
-                  disabled={sending || generating || runtime.status !== "running"}
-                  onChangeSelected={(ids) =>
-                    setResponderChoiceByChat((prev) => ({ ...prev, [activeChatId]: ids }))
-                  }
-                  onRequestReply={(characterId) => void onRequestCharacterReply(characterId)}
-                />
-              )}
-              <PersonaPicker
-                personas={personas}
-                selectedId={activeChatId ? presetProfileByChat[activeChatId]?.personaPresetId : undefined}
-                defaultName={userProfile?.name ?? ""}
-                disabled={!activeChat || sending || generating}
-                onSelect={(personaId) => {
-                  if (activeChatId) {
-                    void choosePersonaForChat(activeChatId, personaId);
-                  }
-                }}
-              />
-              <div className="composer-row">
-                <textarea
-                  ref={composerRef}
-                  value={composerInput}
-                  disabled={!activeChat || sending || generating || Boolean(messageActionBusyId)}
-                  placeholder={composerPlaceholder}
-                  aria-label={composerPlaceholder}
-                  onChange={(event) => {
-                    setComposerInput(event.target.value);
-                    event.target.style.height = "auto";
-                    event.target.style.height = `${Math.min(event.target.scrollHeight, 160)}px`;
-                  }}
-                  onKeyDown={onComposerKeyDown}
-                />
-                <div className="composer-actions">
-                  {generating && (
-                    <button type="button" className="ghost" onClick={() => onStopGeneration()}>
-                      <IconLabel icon="stop">Stop</IconLabel>
-                    </button>
-                  )}
-                  <button className="primary send" type="submit" disabled={!activeChat || !composerInput.trim() || sending || generating || Boolean(messageActionBusyId)}>
-                    <IconLabel icon="send">{sending ? "Sending..." : "Send"}</IconLabel>
-                  </button>
-                </div>
-              </div>
-            </form>
+            <ChatComposer
+              composerRef={composerRef}
+              activeChatId={activeChatId}
+              hasActiveChat={Boolean(activeChat)}
+              groupChatActive={groupChatActive}
+              activeParticipants={activeParticipants}
+              responderChoice={activeChatId ? responderChoiceByChat[activeChatId] ?? [] : []}
+              onChangeResponderChoice={handleChangeResponderChoice}
+              onRequestCharacterReply={onRequestCharacterReply}
+              runtimeRunning={runtime.status === "running"}
+              personas={personas}
+              selectedPersonaId={
+                activeChatId ? presetProfileByChat[activeChatId]?.personaPresetId : undefined
+              }
+              defaultUserName={userProfile?.name ?? ""}
+              onSelectPersona={handleSelectPersona}
+              sending={sending}
+              generating={generating}
+              messageActionBusy={Boolean(messageActionBusyId)}
+              placeholder={composerPlaceholder}
+              onSend={sendWithResponderChoice}
+              onStopGeneration={onStopGeneration}
+            />
           </>
         )}
       </main>
@@ -4020,6 +3764,7 @@ export default function App() {
       {groupBuilderOpen && (
         <dialog
           open
+          aria-modal="true"
           className="modal-overlay"
           aria-label="Create group chat"
         >
@@ -4147,6 +3892,7 @@ export default function App() {
       {showFirstRunOnboarding && (
         <dialog
           open
+          aria-modal="true"
           className="modal-overlay onboarding-overlay"
           aria-label="First-run setup"
         >
@@ -4232,6 +3978,7 @@ export default function App() {
       {settingsOpen && (
         <dialog
           open
+          aria-modal="true"
           className="modal-overlay"
           aria-label="Settings"
         >
@@ -4542,23 +4289,11 @@ export default function App() {
                     <div
                       key={model.id}
                       className={`preset-row${model.isActive ? " active" : ""}`}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => void onSetActiveModel(model.id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          void onSetActiveModel(model.id);
-                        }
-                      }}
                     >
                       <button
                         type="button"
                         className="preset-main"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void onSetActiveModel(model.id);
-                        }}
+                        onClick={() => void onSetActiveModel(model.id)}
                       >
                         <strong>{model.name}{model.isActive ? " (Active)" : ""}</strong>
                         <small>{displayPath(model.path)}</small>
@@ -4567,10 +4302,7 @@ export default function App() {
                         <button
                           type="button"
                           className="ghost"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void onSetActiveModel(model.id);
-                          }}
+                          onClick={() => void onSetActiveModel(model.id)}
                         >
                           {model.isActive ? "Selected" : "Use"}
                         </button>
@@ -4796,6 +4528,7 @@ export default function App() {
       {profileOpen && (
         <dialog
           open
+          aria-modal="true"
           className="modal-overlay"
           aria-label="Your profile"
         >
@@ -4952,6 +4685,7 @@ export default function App() {
       {characterProfileOpen && activeCharacter && (
         <dialog
           open
+          aria-modal="true"
           className="modal-overlay"
           aria-label="Character profile"
         >
@@ -5076,6 +4810,7 @@ export default function App() {
       {editorMode && (
         <dialog
           open
+          aria-modal="true"
           className="modal-overlay"
           aria-label="Character Studio"
         >
@@ -5142,6 +4877,7 @@ export default function App() {
       {commandPaletteOpen && (
         <dialog
           open
+          aria-modal="true"
           className="command-overlay"
           aria-label="Command palette"
         >

@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { readLocalImageDataUrl } from "../../api/tauri";
 
+const MAX_PORTRAIT_CACHE_ENTRIES = 64;
+const SAFE_RASTER_DATA_URL_PATTERN =
+  /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=]+$/i;
+
 const portraitCache = new Map<string, string>();
 const portraitRequests = new Map<string, Promise<string | undefined>>();
 
@@ -12,16 +16,45 @@ function normalizePortraitPath(path?: string): string | undefined {
   return trimmed;
 }
 
+function isDataUri(value: string): boolean {
+  return value.slice(0, 5).toLowerCase() === "data:";
+}
+
+function getSafeInlinePortrait(value: string): string | undefined {
+  return SAFE_RASTER_DATA_URL_PATTERN.test(value) ? value : undefined;
+}
+
+function getCachedPortrait(key: string): string | undefined {
+  const cached = portraitCache.get(key);
+  if (cached !== undefined) {
+    portraitCache.delete(key);
+    portraitCache.set(key, cached);
+  }
+  return cached;
+}
+
+function setCachedPortrait(key: string, value: string): void {
+  if (portraitCache.has(key)) {
+    portraitCache.delete(key);
+  } else if (portraitCache.size >= MAX_PORTRAIT_CACHE_ENTRIES) {
+    const oldestKey = portraitCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      portraitCache.delete(oldestKey);
+    }
+  }
+  portraitCache.set(key, value);
+}
+
 export function useCharacterPortrait(path?: string): string | undefined {
   const normalizedPath = normalizePortraitPath(path);
   const [portraitSrc, setPortraitSrc] = useState<string | undefined>(() => {
     if (!normalizedPath) {
       return undefined;
     }
-    if (normalizedPath.startsWith("data:image/")) {
-      return normalizedPath;
+    if (isDataUri(normalizedPath)) {
+      return getSafeInlinePortrait(normalizedPath);
     }
-    return portraitCache.get(normalizedPath);
+    return getCachedPortrait(normalizedPath);
   });
 
   useEffect(() => {
@@ -29,12 +62,12 @@ export function useCharacterPortrait(path?: string): string | undefined {
       setPortraitSrc(undefined);
       return;
     }
-    if (normalizedPath.startsWith("data:image/")) {
-      setPortraitSrc(normalizedPath);
+    if (isDataUri(normalizedPath)) {
+      setPortraitSrc(getSafeInlinePortrait(normalizedPath));
       return;
     }
 
-    const cached = portraitCache.get(normalizedPath);
+    const cached = getCachedPortrait(normalizedPath);
     if (cached) {
       setPortraitSrc(cached);
       return;
@@ -46,9 +79,12 @@ export function useCharacterPortrait(path?: string): string | undefined {
       existing ??
       readLocalImageDataUrl(normalizedPath)
         .then((dataUrl) => {
-          portraitCache.set(normalizedPath, dataUrl);
+          const safe = getSafeInlinePortrait(dataUrl);
+          if (safe) {
+            setCachedPortrait(normalizedPath, safe);
+          }
           portraitRequests.delete(normalizedPath);
-          return dataUrl;
+          return safe;
         })
         .catch(() => {
           portraitRequests.delete(normalizedPath);

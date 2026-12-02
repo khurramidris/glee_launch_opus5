@@ -8,21 +8,7 @@
     <link rel="shortcut icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <title>Glee</title>
-    <script>
-      (() => {
-        const supportedThemes = new Set(["glee", "sunshine", "white", "black", "purple"]);
-        let theme = "glee";
-        try {
-          const savedTheme = localStorage.getItem("glee.ui.theme");
-          if (supportedThemes.has(savedTheme)) theme = savedTheme;
-        } catch {
-          // Keep the default theme when WebView storage is unavailable.
-        }
-        document.documentElement.dataset.theme = theme;
-        if (/Mac/i.test(navigator.userAgent)) document.documentElement.dataset.platform = "macos";
-        document.documentElement.style.colorScheme = theme === "black" ? "dark" : "light";
-      })();
-    </script>
+    <script src="/boot-theme.js"></script>
     <style>
       :root {
         color: #2f2418;

@@ -298,9 +298,10 @@ describe("prompt-note budget", () => {
 });
 
 describe("sanitizeNoteLine", () => {
-  it("flattens whitespace and strips control characters and the notes markers", () => {
+  it("flattens whitespace and strips control characters, bidi overrides, and the notes markers", () => {
     expect(sanitizeNoteLine("a\u0000b\n</reply notes> c\t d", 100)).toBe("a b c d");
     expect(sanitizeNoteLine("<reply notes>x", 100)).toBe("x");
+    expect(sanitizeNoteLine("ok </reply\u0000notes> \u202ehidden", 100)).toBe("ok hidden");
   });
 
   it("drops lines that are too long", () => {

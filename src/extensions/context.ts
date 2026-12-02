@@ -158,7 +158,7 @@ export function createContext(deps: ContextDeps): ExtensionContext {
           extensionId: id,
           handler: (notes, ctx: NotesContext) =>
             session.alive
-              ? handler(notes, canRead ? ctx : { ...ctx, userText: "" })
+              ? handler(canRead ? notes : [], canRead ? ctx : { ...ctx, userText: "" })
               : undefined,
         });
       },

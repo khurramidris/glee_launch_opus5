@@ -28,7 +28,10 @@ export interface ResourceSetupState {
  * for example after choosing "continue without AI" at startup or losing the
  * connection. Interrupted downloads continue from the bytes already on disk.
  */
-export function useResourceSetup(onInstalled: () => void | Promise<void>) {
+export function useResourceSetup(
+  onInstalled: () => void | Promise<void>,
+  booting = false,
+) {
   const [status, setStatus] = useState<ResourceStatus | null>(null);
   const [running, setRunning] = useState(false);
   const [percent, setPercent] = useState(0);
@@ -36,7 +39,15 @@ export function useResourceSetup(onInstalled: () => void | Promise<void>) {
   const [error, setError] = useState<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
   const runningRef = useRef(false);
+  const mountedRef = useRef(true);
+  const wasBootingRef = useRef(booting);
   const onInstalledRef = useRef(onInstalled);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     onInstalledRef.current = onInstalled;
   }, [onInstalled]);
@@ -44,7 +55,9 @@ export function useResourceSetup(onInstalled: () => void | Promise<void>) {
   const refresh = useCallback(async () => {
     try {
       const latest = await resourceStatus();
-      setStatus(latest);
+      if (mountedRef.current) {
+        setStatus(latest);
+      }
       return latest;
     } catch {
       return null;
@@ -54,6 +67,14 @@ export function useResourceSetup(onInstalled: () => void | Promise<void>) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    const transitionedToReady = wasBootingRef.current && !booting;
+    wasBootingRef.current = booting;
+    if (transitionedToReady) {
+      void refresh();
+    }
+  }, [booting, refresh]);
 
   const start = useCallback(async () => {
     if (runningRef.current) {
@@ -66,6 +87,9 @@ export function useResourceSetup(onInstalled: () => void | Promise<void>) {
     setDetail("Connecting...");
     const meter = new TransferRateMeter();
     const dispose = await listen<ProvisioningProgress>(PROVISIONING_PROGRESS_EVENT, (event) => {
+      if (!mountedRef.current) {
+        return;
+      }
       const progress = event.payload;
       jobIdRef.current = progress.jobId;
       const total = progress.aggregateTotalBytes ?? 0;
@@ -78,24 +102,35 @@ export function useResourceSetup(onInstalled: () => void | Promise<void>) {
         setDetail("Installing...");
       }
     }).catch(() => undefined);
+    if (!mountedRef.current) {
+      dispose?.();
+      runningRef.current = false;
+      return;
+    }
     try {
       await prepareFirstRunResources();
       const latest = await refresh();
-      setPercent(100);
+      if (mountedRef.current) {
+        setPercent(100);
+      }
       if (latest?.ready) {
         await onInstalledRef.current();
       }
     } catch (failure) {
       const message = normalizeError(failure);
       const details = message.indexOf(" Details:");
-      setError(details > 0 ? message.slice(0, details) : message);
+      if (mountedRef.current) {
+        setError(details > 0 ? message.slice(0, details) : message);
+      }
       await refresh();
     } finally {
       dispose?.();
       jobIdRef.current = null;
       runningRef.current = false;
-      setRunning(false);
-      setDetail("");
+      if (mountedRef.current) {
+        setRunning(false);
+        setDetail("");
+      }
     }
   }, [refresh]);
 

@@ -5,6 +5,17 @@ import "./updates.css";
 
 const IS_WINDOWS = typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
 
+function isSafeHttpsUrl(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /** Slim banner for the top of the main column. Renders nothing when there is no update to show. */
 export function UpdateBanner() {
   const status = useUpdateStore((state) => state.status);
@@ -19,6 +30,7 @@ export function UpdateBanner() {
 
   const notes = sanitizeUpdateNotes(info.notes);
   const canDownload = Boolean(info.asset);
+  const hasSafePageUrl = isSafeHttpsUrl(info.pageUrl);
   const percent =
     progress && progress.totalBytes > 0
       ? Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100))
@@ -26,7 +38,7 @@ export function UpdateBanner() {
   const installLabel = IS_WINDOWS ? "Install & restart" : "Open installer";
 
   return (
-    <section className="update-banner" role="status" aria-live="polite" data-status={status}>
+    <section className="update-banner" aria-label="App update" data-status={status}>
       <div className="update-banner-row">
         <p className="update-banner-title">
           <strong>Glee {info.latestVersion} is available</strong>
@@ -43,8 +55,8 @@ export function UpdateBanner() {
               {status === "error" ? "Try again" : "Download update"}
             </button>
           ) : null}
-          {(status === "available" || status === "error") && !canDownload ? (
-            <a className="ghost update-banner-link" href={info.pageUrl} target="_blank" rel="noreferrer">
+          {(status === "available" || status === "error") && !canDownload && hasSafePageUrl ? (
+            <a className="ghost update-banner-link" href={info.pageUrl} target="_blank" rel="noopener noreferrer">
               View release
             </a>
           ) : null}

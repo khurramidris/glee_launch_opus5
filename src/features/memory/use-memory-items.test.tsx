@@ -151,4 +151,34 @@ describe("useMemoryItems", () => {
     });
     await waitFor(() => expect(result.current.items).toHaveLength(3));
   });
+
+  it("rolls back only the failed item without clobbering concurrent mutations", async () => {
+    const { result } = renderHook(() => useMemoryItems({ chatId: "chat-1" }));
+    await waitFor(() => expect(result.current.items).toHaveLength(2));
+
+    let rejectUpdateA!: (reason: Error) => void;
+    let resolveUpdateB!: (value: MemoryItem) => void;
+    mocks.updateMemoryItem
+      .mockReturnValueOnce(new Promise((_, reject) => (rejectUpdateA = reject)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveUpdateB = resolve)));
+
+    let promiseA!: Promise<MemoryItem | null>;
+    let promiseB!: Promise<MemoryItem | null>;
+    act(() => {
+      promiseA = result.current.updateItem("a", { pinned: true });
+      promiseB = result.current.updateItem("b", { content: "Updated B" });
+    });
+
+    await act(async () => {
+      resolveUpdateB(item("b", { pinned: true, content: "Updated B" }));
+      await promiseB;
+    });
+    await act(async () => {
+      rejectUpdateA(new Error("a failed"));
+      await promiseA;
+    });
+
+    expect(result.current.items.find((entry) => entry.id === "a")?.pinned).toBe(false);
+    expect(result.current.items.find((entry) => entry.id === "b")?.content).toBe("Updated B");
+  });
 });

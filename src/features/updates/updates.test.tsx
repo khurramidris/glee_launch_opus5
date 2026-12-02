@@ -109,6 +109,23 @@ describe("UpdateBanner", () => {
     const { container } = render(<UpdateBanner />);
     expect(container.firstChild).toBeNull();
   });
+
+  it("only renders View release link for safe https URLs", () => {
+    useUpdateStore.setState({
+      info: { ...baseInfo, asset: null, pageUrl: "javascript:alert(1)" },
+    });
+    render(<UpdateBanner />);
+    expect(screen.queryByRole("link", { name: "View release" })).toBeNull();
+
+    cleanup();
+    useUpdateStore.setState({
+      info: { ...baseInfo, asset: null, pageUrl: "https://github.com/example/glee/releases/tag/v0.2.0" },
+    });
+    render(<UpdateBanner />);
+    const link = screen.getByRole("link", { name: "View release" });
+    expect(link.getAttribute("href")).toBe("https://github.com/example/glee/releases/tag/v0.2.0");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+  });
 });
 
 describe("UpdateSettingsSection", () => {

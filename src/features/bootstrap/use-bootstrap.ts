@@ -33,6 +33,7 @@ import type { ProvisioningProgress } from "../../types";
 import { normalizeError, sortByRecent, sortChatsByRecent } from "../app/app-domain";
 
 const PROVISIONING_PROGRESS_EVENT = "provisioning-progress";
+let ensureAiResourcesInFlight: Promise<boolean> | null = null;
 
 function waitForBootOverlayPaint(): Promise<void> {
   if (typeof window === "undefined") {
@@ -72,7 +73,17 @@ function setupStatus(progress: ProvisioningProgress): string {
  * Makes sure the AI model and engine are installed before the workspace
  * opens. Returns false when the user chooses to continue without them.
  */
-async function ensureAiResources(): Promise<boolean> {
+function ensureAiResources(): Promise<boolean> {
+  if (ensureAiResourcesInFlight) {
+    return ensureAiResourcesInFlight;
+  }
+  ensureAiResourcesInFlight = runEnsureAiResources().finally(() => {
+    ensureAiResourcesInFlight = null;
+  });
+  return ensureAiResourcesInFlight;
+}
+
+async function runEnsureAiResources(): Promise<boolean> {
   const status = await resourceStatus().catch(() => null);
   if (status?.ready && status.items.every((item) => item.installed)) {
     return true;

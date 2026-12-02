@@ -18,10 +18,16 @@ const QUIT_DELAY_MS = 1500;
 export function useUpdates(): void {
   useEffect(() => {
     let disposed = false;
+    let settingsLoaded = false;
     let unlisten: (() => void) | undefined;
     const store = useUpdateStore;
 
-    void store.getState().loadSettings();
+    void store
+      .getState()
+      .loadSettings()
+      .finally(() => {
+        settingsLoaded = true;
+      });
     onUpdateDownloadProgress((progress) => store.getState().applyProgress(progress))
       .then((dispose) => {
         if (disposed) dispose();
@@ -34,7 +40,9 @@ export function useUpdates(): void {
     const startup = window.setTimeout(() => void store.getState().check(false), UPDATE_STARTUP_DELAY_MS);
     const daily = window.setInterval(() => void store.getState().check(false), UPDATE_INTERVAL_MS);
     const onFocus = () => {
+      if (!settingsLoaded) return;
       const { lastCheckedAt, settings, status } = store.getState();
+      if (settings?.updatesEnabled === false) return;
       if (shouldCheckOnFocus(Date.now(), lastCheckedAt, settings?.autoCheck ?? true, status)) {
         void store.getState().check(false);
       }

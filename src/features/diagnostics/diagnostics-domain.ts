@@ -308,6 +308,13 @@ function runtimeIssueHeadline(
   };
 }
 
+export function redactSupportPath(value: string): string {
+  return value
+    .replace(/[A-Za-z]:\\Users\\[^\\/\s]+/gi, "<USER_HOME>")
+    .replace(/[A-Za-z]:\/Users\/[^\\/\s]+/gi, "<USER_HOME>")
+    .replace(/\/(?:Users|home)\/[^/\s]+/g, "<USER_HOME>");
+}
+
 export function buildRuntimeSupportSummary(
   runtime: RuntimeState,
   snapshot: DiagnosticsSnapshot | null,
@@ -328,13 +335,15 @@ export function buildRuntimeSupportSummary(
 
   const compactError = compactWhitespace(runtime.error);
   if (compactError) {
-    lines.push(`Runtime error: ${compactError}`);
+    lines.push(`Runtime error: ${redactSupportPath(compactError)}`);
   }
   if (runtime.logFile) {
-    lines.push(`Runtime log: ${runtime.logFile}`);
+    lines.push(`Runtime log: ${redactSupportPath(runtime.logFile)}`);
   }
   if (priorityCheck && priorityCheck.status !== "ok") {
-    lines.push(`Top health issue: ${priorityCheck.label} - ${priorityCheck.detail}`);
+    lines.push(
+      `Top health issue: ${priorityCheck.label} - ${redactSupportPath(priorityCheck.detail)}`,
+    );
   }
 
   return lines.join("\n");

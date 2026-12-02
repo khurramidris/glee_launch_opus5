@@ -71,4 +71,19 @@ describe("useResourceSetup", () => {
     expect(result.current.needsSetup).toBe(true);
     expect(onInstalled).not.toHaveBeenCalled();
   });
+
+  it("refreshes setup status when booting transitions from true to false", async () => {
+    mocks.resourceStatus
+      .mockResolvedValueOnce(status({ ready: false }))
+      .mockResolvedValueOnce(status({ ready: true, missingRequiredBytes: 0, partialRequiredBytes: 0 }));
+    const onInstalled = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ booting }: { booting: boolean }) => useResourceSetup(onInstalled, booting),
+      { initialProps: { booting: true } },
+    );
+
+    await waitFor(() => expect(result.current.needsSetup).toBe(true));
+    rerender({ booting: false });
+    await waitFor(() => expect(result.current.needsSetup).toBe(false));
+  });
 });

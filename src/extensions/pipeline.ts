@@ -157,8 +157,9 @@ export async function runBeforeSend(
 // smuggle in control characters; collapse to one visible line.
 export function sanitizeNoteLine(line: string, maxChars: number): string {
   const cleaned = line
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/<\/?\s*reply notes\s*>/gi, "")
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/<\/?\s*reply\s+notes\s*>/gi, "")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned.length > maxChars ? "" : cleaned;
@@ -197,6 +198,7 @@ export async function runTransformNotes(
   const startedAt = (options.now ?? Date.now)();
   const prepended: string[] = [];
   const appended: string[] = [];
+  const existing = new Set<string>(baseNotes);
   let totalRemaining = options.budget.totalChars;
 
   for (const entry of entries) {
@@ -238,12 +240,16 @@ export async function runTransformNotes(
           }
           continue;
         }
+        if (existing.has(line)) {
+          continue;
+        }
         // The joining newline counts, matching how the notes are rendered.
         const cost = line.length + 1;
         if (cost > allowance) {
           dropped += 1;
           continue;
         }
+        existing.add(line);
         into.push(line);
         allowance -= cost;
         totalRemaining -= cost;

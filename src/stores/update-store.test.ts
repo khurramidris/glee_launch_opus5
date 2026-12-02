@@ -161,6 +161,31 @@ describe("update store", () => {
     expect(api.setUpdateSettings).toHaveBeenCalledWith({ autoCheck: false });
     expect(useUpdateStore.getState().settings?.autoCheck).toBe(false);
   });
+
+  it("ignores stale rejection or completion from a cancelled download after re-downloading", async () => {
+    let rejectFirst!: (reason: string) => void;
+    let resolveSecond!: (path: string) => void;
+    api.checkForUpdate.mockResolvedValue(info());
+    api.downloadUpdate
+      .mockReturnValueOnce(new Promise((_, reject) => (rejectFirst = reject)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveSecond = resolve)));
+    api.cancelUpdateDownload.mockResolvedValue(true);
+
+    await useUpdateStore.getState().check();
+    const firstDownload = useUpdateStore.getState().download();
+    await useUpdateStore.getState().cancel();
+    const secondDownload = useUpdateStore.getState().download();
+
+    rejectFirst("first attempt failed");
+    await firstDownload;
+    expect(useUpdateStore.getState().status).toBe("downloading");
+    expect(useUpdateStore.getState().error).toBeNull();
+
+    resolveSecond("/downloads/Glee_0.2.0_x64-setup.exe");
+    await secondDownload;
+    expect(useUpdateStore.getState().status).toBe("ready");
+    expect(useUpdateStore.getState().installerPath).toBe("/downloads/Glee_0.2.0_x64-setup.exe");
+  });
 });
 
 describe("update scheduling and banner visibility", () => {

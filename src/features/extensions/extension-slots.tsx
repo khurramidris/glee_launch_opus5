@@ -44,10 +44,14 @@ export function ComposerExtensionTools() {
   );
 }
 
+const HIDDEN_SETTINGS_EXTENSIONS = new Set(["glee.prompt-snippets"]);
+
 /** Settings sections contributed by extensions, plus the on/off list. */
 export function ExtensionSettings() {
   const sections = useSettingsSections();
-  const extensions = useExtensions();
+  const extensions = useExtensions().filter(
+    (extension) => !HIDDEN_SETTINGS_EXTENSIONS.has(extension.id),
+  );
   const registry = useExtensionRegistry();
   const wording = new Map(PERMISSION_INFO.map((info) => [info.permission, info.description]));
 

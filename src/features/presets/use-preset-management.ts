@@ -42,6 +42,7 @@ export function usePresetManagement() {
   } = usePresetStore();
 
   const presetProfileByChatRef = useRef(presetProfileByChat);
+  const generationPresetsRef = useRef(generationPresets);
   const presetProfileLoadedByChatRef = useRef<Record<string, boolean>>({});
   const pendingPresetSelectionByChatRef = useRef<Record<string, ChatPresetSelection>>({});
   const presetProfilePersistSeqByChatRef = useRef<Record<string, number>>({});
@@ -49,6 +50,10 @@ export function usePresetManagement() {
   useEffect(() => {
     presetProfileByChatRef.current = presetProfileByChat;
   }, [presetProfileByChat]);
+
+  useEffect(() => {
+    generationPresetsRef.current = generationPresets;
+  }, [generationPresets]);
 
   const persistPresetProfileSelection = useCallback(
     async (chatId: string, selection: ChatPresetSelection): Promise<void> => {
@@ -88,7 +93,7 @@ export function usePresetManagement() {
     presetProfileLoadedByChatRef.current[chatId] = false;
     const cachedProfile = presetProfileByChatRef.current[chatId];
     setActiveGenerationPresetId(
-      resolveActivePresetId(cachedProfile?.generationPresetId, generationPresets),
+      resolveActivePresetId(cachedProfile?.generationPresetId, generationPresetsRef.current),
     );
 
     let cancelled = false;
@@ -114,7 +119,7 @@ export function usePresetManagement() {
           delete pendingPresetSelectionByChatRef.current[targetChatId];
           const nextGenerationPresetId = resolveActivePresetId(
             pendingSelection.generationPresetId,
-            generationPresets,
+            generationPresetsRef.current,
           );
           setActiveGenerationPresetId(nextGenerationPresetId);
           presetProfileLoadedByChatRef.current[targetChatId] = true;
@@ -125,13 +130,13 @@ export function usePresetManagement() {
         }
 
         setActiveGenerationPresetId(
-          resolveActivePresetId(profile?.generationPresetId, generationPresets),
+          resolveActivePresetId(profile?.generationPresetId, generationPresetsRef.current),
         );
       } catch (error) {
         if (!cancelled) {
           setNotice({ kind: "error", message: normalizeError(error) });
           setActiveGenerationPresetId((prev) =>
-            resolveActivePresetId(prev, generationPresets),
+            resolveActivePresetId(prev, generationPresetsRef.current),
           );
         }
       } finally {
@@ -147,7 +152,6 @@ export function usePresetManagement() {
     };
   }, [
     activeChatId,
-    generationPresets,
     persistPresetProfileSelection,
     setActiveGenerationPresetId,
     setNotice,

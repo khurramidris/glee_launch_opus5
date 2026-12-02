@@ -148,6 +148,7 @@ describe("character packs", () => {
     expectRejected(wrap({ ...card, extensions: { x: 1 } }), "characters[0].extensions");
     expectRejected(wrap({ ...card, character_book: {} }), "characters[0].character_book");
     expectRejected(wrap({ ...card, id: "stolen" }), "characters[0].id");
+    expectRejected(wrap({ spec: "chara_card_v2", data: { name: "Mira" }, extra: true }), "characters[0].extra", /Unknown/);
   });
 
   it("requires a name and rejects the same field given twice", () => {
