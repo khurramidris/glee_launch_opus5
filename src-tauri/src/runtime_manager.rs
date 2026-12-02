@@ -55,6 +55,7 @@ pub struct RuntimeStartRequest {
 #[derive(Debug)]
 struct RuntimeInner {
     child: Option<Child>,
+    key_path: Option<PathBuf>,
     status: RuntimeStatusResponse,
     fingerprint: Option<RuntimeLaunchFingerprint>,
     generation: u64,
@@ -140,6 +141,7 @@ impl RuntimeManager {
         Ok(Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
                 child: None,
+                key_path: None,
                 status: RuntimeStatusResponse::stopped(),
                 fingerprint: None,
                 generation: 0,
@@ -150,6 +152,10 @@ impl RuntimeManager {
             log_label,
             client,
         })
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub async fn start(
@@ -170,8 +176,15 @@ impl RuntimeManager {
             )));
         }
 
-        let _operation = self.operation.lock().await;
+        // Bump generation before waiting on `operation` so any in-flight
+        // startup/health loop cancels immediately instead of blocking.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _operation = self.operation.lock().await;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err(AppError::Runtime(
+                "runtime start was cancelled by a newer lifecycle operation".to_string(),
+            ));
+        }
         let binary = request.binary_path.clone();
         let fingerprint = RuntimeLaunchFingerprint {
             model_id: request.model_id.clone(),
@@ -187,17 +200,22 @@ impl RuntimeManager {
             if let Some(child) = state.child.as_mut() {
                 if child.try_wait()?.is_none() {
                     if state.fingerprint.as_ref() == Some(&fingerprint) {
+                        state.generation = generation;
                         return Ok(state.status.clone());
                     }
                     child_to_stop = state.child.take();
+                    clear_key_file(&mut state);
                     state.status = RuntimeStatusResponse::stopped();
                     state.fingerprint = None;
                 } else {
                     state.child = None;
+                    clear_key_file(&mut state);
                     state.status = RuntimeStatusResponse::stopped();
                     state.fingerprint = None;
                     self.remove_owned_process_record();
                 }
+            } else {
+                clear_key_file(&mut state);
             }
             state.generation = generation;
         }
@@ -228,7 +246,11 @@ impl RuntimeManager {
         // Every launch gets a fresh key so other local programs and web pages
         // cannot use the server or read conversations from it.
         let api_key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let key_path = log_dir.join(format!("llama-server-{}.key", self.log_label));
+        let key_path = log_dir.join(format!(
+            "llama-server-{}-{}.key",
+            self.log_label,
+            Uuid::new_v4()
+        ));
         write_private_file(&key_path, api_key.as_bytes())?;
 
         let mut command = Command::new(&binary);
@@ -293,6 +315,7 @@ impl RuntimeManager {
         {
             let mut state = self.inner.lock().await;
             state.child = Some(child);
+            state.key_path = Some(key_path);
             state.status = status;
             state.fingerprint = Some(fingerprint);
             state.generation = generation;
@@ -324,6 +347,7 @@ impl RuntimeManager {
         let child = {
             let mut state = self.inner.lock().await;
             let child = state.child.take();
+            clear_key_file(&mut state);
             state.status = RuntimeStatusResponse::stopped();
             state.fingerprint = None;
             state.generation = generation;
@@ -352,6 +376,7 @@ impl RuntimeManager {
                     false,
                 );
                 state.child = None;
+                clear_key_file(&mut state);
                 let mut stopped = RuntimeStatusResponse::stopped();
                 stopped.log_file = state.status.log_file.clone();
                 stopped.error = Some(message);
@@ -380,17 +405,13 @@ impl RuntimeManager {
                     "runtime start was cancelled by a newer lifecycle operation".to_string(),
                 ));
             }
-            if let Ok(response) = self.client.get(&health_url).send().await {
-                if response.status().is_success() {
-                    return Ok(());
-                }
-            }
 
             {
                 let mut state = self.inner.lock().await;
                 if let Some(child) = state.child.as_mut() {
                     if let Some(exit_status) = child.try_wait()? {
                         state.child = None;
+                        clear_key_file(&mut state);
                         let message = format_runtime_exit_message(
                             &exit_status,
                             state.status.log_file.as_deref(),
@@ -406,6 +427,25 @@ impl RuntimeManager {
                     return Err(AppError::Runtime(
                         "llama-server process handle is missing".to_string(),
                     ));
+                }
+            }
+
+            if let Ok(response) = self.client.get(&health_url).send().await {
+                if response.status().is_success() {
+                    let mut state = self.inner.lock().await;
+                    if self.generation.load(Ordering::Acquire) != generation {
+                        drop(state);
+                        self.terminate_cancelled(generation).await?;
+                        return Err(AppError::Runtime(
+                            "runtime start was cancelled by a newer lifecycle operation"
+                                .to_string(),
+                        ));
+                    }
+                    if let Some(child) = state.child.as_mut() {
+                        if child.try_wait()?.is_none() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
 
@@ -439,6 +479,7 @@ impl RuntimeManager {
     async fn terminate_with_error_locked(&self, message: String, generation: u64) -> AppResult<()> {
         let child = {
             let mut state = self.inner.lock().await;
+            clear_key_file(&mut state);
             state.status.state = RuntimePhase::Error;
             state.status.error = Some(message);
             state.fingerprint = None;
@@ -464,6 +505,7 @@ impl RuntimeManager {
                 return Ok(());
             }
             let child = state.child.take();
+            clear_key_file(&mut state);
             state.status = RuntimeStatusResponse::stopped();
             state.fingerprint = None;
             child
@@ -581,10 +623,7 @@ fn write_owned_process_record(
         .record_path
         .with_extension(format!("{}.tmp", ownership.instance_id));
     fs::write(&temp_path, bytes)?;
-    if ownership.record_path.exists() {
-        fs::remove_file(&ownership.record_path)?;
-    }
-    fs::rename(temp_path, &ownership.record_path)?;
+    crate::resources::replace_file(&temp_path, &ownership.record_path)?;
     Ok(())
 }
 
@@ -707,11 +746,17 @@ fn prune_runtime_logs(log_dir: &Path, log_label: &str) {
     }
 }
 
+fn clear_key_file(state: &mut RuntimeInner) {
+    if let Some(path) = state.key_path.take() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn write_private_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -719,6 +764,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
             .mode(0o600)
             .open(path)?;
         file.write_all(bytes)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     fs::write(path, bytes)?;

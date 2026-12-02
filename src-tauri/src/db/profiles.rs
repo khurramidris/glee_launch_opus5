@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 
 use crate::errors::{AppError, AppResult};
 use crate::types::UserProfileRecord;
@@ -52,7 +52,7 @@ impl Database {
 
     pub fn upsert_user_profile(&self, patch: UserProfilePatch<'_>) -> AppResult<UserProfileRecord> {
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing = transaction
             .query_row(
@@ -124,9 +124,9 @@ impl Database {
         transaction.execute(
             "
             INSERT INTO user_profiles (
-                id, display_name, about, gender, avatar, traits_json, preferences, boundaries, created_at, updated_at
+                id, display_name, about, gender, avatar, traits_json, preferences, boundaries, preferences_json, boundaries_json, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', '[]', ?9, ?10)
             ON CONFLICT(id) DO UPDATE SET
                 display_name = excluded.display_name,
                 about = excluded.about,
@@ -135,6 +135,8 @@ impl Database {
                 traits_json = excluded.traits_json,
                 preferences = excluded.preferences,
                 boundaries = excluded.boundaries,
+                preferences_json = '[]',
+                boundaries_json = '[]',
                 updated_at = excluded.updated_at
             ",
             params![

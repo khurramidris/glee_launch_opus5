@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use crate::errors::{AppError, AppResult};
 use crate::types::{AutoSummaryBatchRecord, ChatMemoryRecord, MessageRecord};
@@ -166,7 +166,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let history_epoch: Option<i64> = transaction
             .query_row(

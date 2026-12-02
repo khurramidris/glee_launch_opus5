@@ -7,11 +7,13 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::types::{RuntimeSelectionInfo, RuntimeStatusResponse};
 
@@ -25,6 +27,8 @@ struct CheckRecords {
     results: BTreeMap<String, bool>,
 }
 
+static GPU_CHECK_STORE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Remembered GPU check results, stored as a small JSON file.
 pub struct GpuCheckStore {
     path: PathBuf,
@@ -36,17 +40,29 @@ impl GpuCheckStore {
     }
 
     pub fn get(&self, key: &str) -> Option<bool> {
+        let _guard = GPU_CHECK_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         read_records(&self.path).results.get(key).copied()
     }
 
     pub fn put(&self, key: &str, passed: bool) {
+        let _guard = GPU_CHECK_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut records = read_records(&self.path);
         records.results.insert(key.to_string(), passed);
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(text) = serde_json::to_string_pretty(&records) {
-            if let Err(error) = fs::write(&self.path, text) {
+            let temp = self
+                .path
+                .with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+            if let Err(error) = fs::write(&temp, text)
+                .and_then(|()| crate::resources::replace_file(&temp, &self.path))
+            {
+                let _ = fs::remove_file(&temp);
                 eprintln!("could not save GPU check result: {error}");
             }
         }
@@ -128,7 +144,21 @@ pub fn answer_looks_right(answer: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .next()
         .is_some_and(|word| word == "4" || word == "four");
-    starts_with_four || answer.contains("= 4") || answer.contains("is 4")
+    starts_with_four
+        || contains_standalone_four(&answer, "= 4")
+        || contains_standalone_four(&answer, "is 4")
+}
+
+fn contains_standalone_four(answer: &str, pattern: &str) -> bool {
+    let mut rest = answer;
+    while let Some(pos) = rest.find(pattern) {
+        let after = &rest[pos + pattern.len()..];
+        if !after.starts_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

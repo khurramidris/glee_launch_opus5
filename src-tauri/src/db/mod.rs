@@ -93,6 +93,17 @@ impl Database {
         Ok(database)
     }
 
+    /// Creates a handle for restoring a backup when the live database itself
+    /// failed startup validation and cannot run `init()`.
+    pub fn uninitialized_for_restore(path: PathBuf) -> Self {
+        Self {
+            path,
+            vector_search: register_vector_extension(),
+            last_migration_backup_path: None,
+            operation_lock: Arc::new(RwLock::new(())),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         self.path.as_path()
     }
@@ -128,13 +139,16 @@ impl Database {
     }
 
     pub fn list_backups(&self) -> AppResult<Vec<DatabaseBackupRecord>> {
-        let backup_dir = self.backup_dir();
+        Self::list_backups_in_dir(&self.backup_dir())
+    }
+
+    pub fn list_backups_in_dir(backup_dir: &Path) -> AppResult<Vec<DatabaseBackupRecord>> {
         if !backup_dir.exists() {
             return Ok(Vec::new());
         }
 
         let mut backups = Vec::new();
-        for entry in std::fs::read_dir(&backup_dir)? {
+        for entry in std::fs::read_dir(backup_dir)? {
             let entry = entry?;
             if let Some(record) = database_backup_record(&entry.path())? {
                 backups.push(record);
@@ -183,12 +197,36 @@ impl Database {
             )?;
 
             std::fs::create_dir_all(&backup_dir)?;
-            let mut live_destination = self.open_connection()?;
-            let previous_max_epoch: i64 = live_destination.query_row(
-                "SELECT COALESCE(MAX(history_epoch), 0) FROM chats",
-                [],
-                |row| row.get(0),
-            )?;
+            let live_preparation = (|| -> AppResult<(Connection, i64, PathBuf)> {
+                let connection = self.open_connection()?;
+                let previous_max_epoch: i64 = connection.query_row(
+                    "SELECT COALESCE(MAX(history_epoch), 0) FROM chats",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let safety_backup_path =
+                    create_database_file_backup(&connection, &backup_dir, "pre-restore")?;
+                Ok((connection, previous_max_epoch, safety_backup_path))
+            })();
+            let (mut live_destination, previous_max_epoch, safety_backup_path) =
+                match live_preparation {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        // Live DB is corrupt or unreadable: quarantine raw file as a
+                        // pre-restore safety copy, clear sidecars, and recreate fresh.
+                        let timestamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+                        let corrupt_backup_path = backup_dir.join(format!(
+                            "glee-pre-restore-corrupt-{timestamp}-{}.sqlite3",
+                            Uuid::new_v4()
+                        ));
+                        if self.path.is_file() {
+                            std::fs::copy(&self.path, &corrupt_backup_path)?;
+                        }
+                        remove_database_files(&self.path);
+                        let fresh_live = self.open_connection()?;
+                        (fresh_live, 0_i64, corrupt_backup_path)
+                    }
+                };
             let epoch_fence = previous_max_epoch.checked_add(1).ok_or_else(|| {
                 AppError::DatabaseIntegrity(
                     "chat history epoch is exhausted; restore cannot safely fence stale workers"
@@ -201,8 +239,6 @@ impl Database {
                         .to_string(),
                 )
             })?;
-            let safety_backup_path =
-                create_database_file_backup(&live_destination, &backup_dir, "pre-restore")?;
             prune_database_backups(
                 &backup_dir,
                 "pre-restore",
@@ -1598,6 +1634,7 @@ fn create_database_file_backup(
             let backup = Backup::new(source, &mut destination)?;
             backup.run_to_completion(64, Duration::from_millis(10), None)?;
         }
+        destination.pragma_update(None, "journal_mode", "DELETE")?;
         validate_database_integrity(&destination)
     })();
 

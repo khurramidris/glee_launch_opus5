@@ -1,7 +1,7 @@
 //! Small chat edits that do not rewrite the rest of the conversation:
 //! removing a single message and renaming a chat.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use crate::errors::{AppError, AppResult};
 use crate::types::{ChatHistoryMutationRecord, ChatRecord};
@@ -26,7 +26,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let target: Option<(String, i64, i64)> = transaction
             .query_row(
                 "SELECT messages.chat_id, messages.rowid, chats.history_epoch FROM messages INNER JOIN chats ON chats.id = messages.chat_id WHERE messages.id = ?1",
@@ -62,7 +62,9 @@ impl Database {
             )?;
         }
 
-        delete_message_vectors(&transaction, id)?;
+        if self.vector_search {
+            delete_message_vectors(&transaction, id)?;
+        }
         transaction.execute(
             "DELETE FROM message_embedding_invalidations WHERE message_id = ?1",
             [id],

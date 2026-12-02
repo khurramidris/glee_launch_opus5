@@ -2,6 +2,7 @@
 //! memory manager, recall during a reply, the extraction window/store pair the
 //! frontend drives, and the embedding backfill that keeps item vectors current.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::db::{
@@ -25,6 +26,15 @@ const RELATED_ITEMS_QUERY_CHARS: usize = 1500;
 const BACKFILL_BATCH: usize = 8;
 
 static ITEM_BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
+static ITEM_BACKFILL_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct BackfillRunningGuard;
+
+impl Drop for BackfillRunningGuard {
+    fn drop(&mut self) {
+        ITEM_BACKFILL_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 #[tauri::command]
 pub(crate) async fn list_memory_items(
@@ -326,6 +336,7 @@ pub(crate) fn schedule_item_embedding_backfill<R: tauri::Runtime>(
     if service.is_stopped() {
         return;
     }
+    ITEM_BACKFILL_PENDING.store(true, Ordering::Release);
     if ITEM_BACKFILL_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -333,10 +344,16 @@ pub(crate) fn schedule_item_embedding_backfill<R: tauri::Runtime>(
         return;
     }
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = backfill_item_embeddings(&app_handle, &db, &service).await {
-            eprintln!("memory item indexing stopped: {error}");
+        let _guard = BackfillRunningGuard;
+        while ITEM_BACKFILL_PENDING.swap(false, Ordering::AcqRel) {
+            if service.is_stopped() {
+                break;
+            }
+            if let Err(error) = backfill_item_embeddings(&app_handle, &db, &service).await {
+                eprintln!("memory item indexing stopped: {error}");
+                break;
+            }
         }
-        ITEM_BACKFILL_RUNNING.store(false, Ordering::Release);
     });
 }
 
@@ -345,13 +362,20 @@ async fn backfill_item_embeddings<R: tauri::Runtime>(
     db: &Database,
     service: &EmbeddingService,
 ) -> AppResult<()> {
+    let mut skipped_ids = HashSet::new();
     while !service.is_stopped() {
         let model_id = service.index_id();
         let list_model = model_id.clone();
-        let items = run_db_task(db.clone(), move |database| {
-            database.list_memory_items_missing_embeddings(&list_model, BACKFILL_BATCH)
+        let fetch_limit = BACKFILL_BATCH.saturating_add(skipped_ids.len());
+        let candidates = run_db_task(db.clone(), move |database| {
+            database.list_memory_items_missing_embeddings(&list_model, fetch_limit)
         })
         .await?;
+        let items: Vec<MemoryItemRecord> = candidates
+            .into_iter()
+            .filter(|item| !skipped_ids.contains(&item.id))
+            .take(BACKFILL_BATCH)
+            .collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -366,7 +390,11 @@ async fn backfill_item_embeddings<R: tauri::Runtime>(
                     let store_model = model_id.clone();
                     let content = item.content.clone();
                     let id = item.id.clone();
-                    run_db_task(db.clone(), move |database| {
+                    let service_for_db = service.clone();
+                    let stored = run_db_task(db.clone(), move |database| {
+                        if service_for_db.is_stopped() {
+                            return Ok(false);
+                        }
                         database.set_memory_item_embedding_for_content(
                             &id,
                             &store_model,
@@ -375,16 +403,22 @@ async fn backfill_item_embeddings<R: tauri::Runtime>(
                         )
                     })
                     .await?;
-                    stored_any = true;
+                    if stored {
+                        stored_any = true;
+                    } else {
+                        skipped_ids.insert(item.id);
+                    }
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    last_error = Some(error);
+                    skipped_ids.insert(item.id);
+                }
             }
             tokio::task::yield_now().await;
         }
-        if !stored_any {
-            return Err(last_error.unwrap_or_else(|| {
-                AppError::Runtime("memory item indexing made no progress".to_string())
-            }));
+        if !stored_any && last_error.is_some() {
+            // Keep progressing past isolated failing items; only abort if nothing remains.
+            continue;
         }
     }
     Ok(())

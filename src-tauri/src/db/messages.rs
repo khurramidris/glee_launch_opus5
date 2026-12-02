@@ -40,7 +40,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_epoch: Option<i64> = transaction
             .query_row(
                 "SELECT history_epoch FROM chats WHERE id = ?1",
@@ -120,7 +120,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let chat = transaction
             .query_row(
@@ -225,7 +225,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let message_chat: Option<(String, i64)> = transaction
             .query_row(
@@ -289,7 +289,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let target: Option<(String, i64, i64)> = transaction
             .query_row(
                 "SELECT messages.chat_id, messages.rowid, chats.history_epoch FROM messages INNER JOIN chats ON chats.id = messages.chat_id WHERE messages.id = ?1",
@@ -300,6 +300,16 @@ impl Database {
         let (chat_id, target_rowid, history_epoch) =
             target.ok_or_else(|| AppError::NotFound(format!("message {id} was not found")))?;
         assert_expected_epoch(&chat_id, history_epoch, Some(expected_history_epoch))?;
+
+        let mut affected_message_ids: Vec<String> = {
+            let mut statement =
+                transaction.prepare("SELECT id FROM messages WHERE chat_id = ?1 AND rowid > ?2")?;
+            let rows = statement.query_map(params![&chat_id, target_rowid], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        affected_message_ids.push(id.to_string());
 
         transaction.execute(
             "UPDATE messages SET content = ?1 WHERE id = ?2",
@@ -317,6 +327,54 @@ impl Database {
             "DELETE FROM messages WHERE chat_id = ?1 AND rowid > ?2",
             params![chat_id, target_rowid],
         )?;
+        if self.vector_search {
+            for affected_id in &affected_message_ids {
+                delete_message_vectors(&transaction, affected_id)?;
+            }
+        }
+        // Rewind memory extraction cursor if it pointed at or past the edited turn.
+        let cursor_needs_rewind: bool = transaction
+            .query_row(
+                "SELECT through_message_id FROM memory_extraction_state WHERE chat_id = ?1",
+                [&chat_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|through_id| {
+                let cursor_rowid: Option<i64> = transaction
+                    .query_row(
+                        "SELECT rowid FROM messages WHERE id = ?1 AND chat_id = ?2",
+                        params![through_id, &chat_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                cursor_rowid.is_none_or(|rowid| rowid >= target_rowid)
+            });
+        if cursor_needs_rewind {
+            let prior_message: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT id, created_at FROM messages WHERE chat_id = ?1 AND rowid < ?2 ORDER BY rowid DESC LIMIT 1",
+                    params![&chat_id, target_rowid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match prior_message {
+                Some((prior_id, prior_created_at)) => {
+                    transaction.execute(
+                        "UPDATE memory_extraction_state SET through_message_id = ?2, through_created_at = ?3, updated_at = ?4 WHERE chat_id = ?1",
+                        params![&chat_id, prior_id, prior_created_at, now_rfc3339()],
+                    )?;
+                }
+                None => {
+                    transaction.execute(
+                        "DELETE FROM memory_extraction_state WHERE chat_id = ?1",
+                        [&chat_id],
+                    )?;
+                }
+            }
+        }
         transaction.execute("DELETE FROM chat_memory WHERE chat_id = ?1", [&chat_id])?;
         transaction.execute(
             "DELETE FROM chat_relationship_states WHERE chat_id = ?1",
@@ -336,7 +394,6 @@ impl Database {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         transaction.commit()?;
-        self.delete_chat_vectors_best_effort(&chat_id);
         Ok(ChatHistoryMutationRecord {
             chat_id,
             history_epoch: next_epoch,
@@ -634,7 +691,8 @@ impl Database {
             let Some(mut connection) = self.open_vec_connection()? else {
                 return Ok(());
             };
-            let transaction = connection.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             delete_chat_vectors(&transaction, chat_id)?;
             transaction.commit()?;
             Ok(())

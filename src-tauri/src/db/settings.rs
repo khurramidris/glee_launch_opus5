@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior};
 
 use crate::errors::{AppError, AppResult};
 use crate::types::{AppSettingRecord, RuntimeLaunchSettingsRecord, RuntimePerformanceMode};
@@ -35,7 +35,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::upsert_setting_tx(&transaction, key, value, &super::now_rfc3339())?;
         transaction.commit()?;
         Ok(())
@@ -78,7 +78,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = super::now_rfc3339();
 
         let warmup_value = if warmup_enabled { "true" } else { "false" };

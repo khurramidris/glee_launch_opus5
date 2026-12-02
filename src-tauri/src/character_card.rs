@@ -80,6 +80,7 @@ pub fn map_character_card_value(
         .unwrap_or_default();
     let avatar = pick_card_string(data, &["avatar", "image"])
         .or_else(|| pick_card_string(value, &["avatar", "image"]))
+        .filter(|candidate| crate::portraits::is_safe_raster_data_url(candidate))
         .or(fallback_avatar)
         .unwrap_or_default();
     let alternate_greetings = pick_card_tags(data, &["alternate_greetings"])

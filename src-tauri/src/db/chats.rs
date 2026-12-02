@@ -62,7 +62,7 @@ impl Database {
         let chat_id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let clean_character_id = if let Some(character_id) = character_id {
             let id = character_id.trim();
@@ -129,7 +129,7 @@ impl Database {
         let chat_id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         for character_id in &normalized_character_ids {
             let exists: i64 = transaction.query_row(
@@ -193,7 +193,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let chat_mode = transaction
             .query_row(
@@ -339,7 +339,7 @@ impl Database {
             .map(ToOwned::to_owned);
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let source_chat = transaction
             .query_row(

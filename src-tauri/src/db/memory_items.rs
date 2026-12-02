@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -271,7 +273,7 @@ impl Database {
         let importance = resolve_importance(input.importance)?;
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (scope, character_id, chat_id) = resolve_owner(
             &transaction,
             &input.scope,
@@ -330,7 +332,7 @@ impl Database {
             ));
         }
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = fetch_item(&transaction, id)?
             .ok_or_else(|| AppError::NotFound(format!("memory item {id} was not found")))?;
 
@@ -463,11 +465,13 @@ impl Database {
         vector: &[f32],
         content: &str,
     ) -> AppResult<bool> {
-        let connection = self.open_connection()?;
-        let current = fetch_item(&connection, item_id.trim())?;
+        let mut connection = self.open_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = fetch_item(&transaction, item_id.trim())?;
         match current {
             Some(item) if item.content == content && !item.archived => {
-                store_embedding(&connection, &item.id, embedding_model_id, vector)?;
+                store_embedding(&transaction, &item.id, embedding_model_id, vector)?;
+                transaction.commit()?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -646,7 +650,7 @@ impl Database {
 
     fn mark_memory_items_recalled(&self, ids: &[String]) -> AppResult<()> {
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stamp = now_rfc3339();
         for id in ids {
             transaction.execute(
@@ -859,7 +863,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let history_epoch: Option<i64> = transaction
             .query_row(
                 "SELECT history_epoch FROM chats WHERE id = ?1",

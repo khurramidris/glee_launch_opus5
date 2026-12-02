@@ -163,6 +163,12 @@ const MODEL_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MODEL_DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 static MODEL_DOWNLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODEL_DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
+static RUNTIME_START_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+const MODEL_DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+fn runtime_start_lock() -> &'static tokio::sync::Mutex<()> {
+    RUNTIME_START_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 fn resources_for(app_handle: &tauri::AppHandle<impl tauri::Runtime>) -> AppResult<Resources> {
     let app_data_dir = app_handle
@@ -316,11 +322,15 @@ async fn download_model<R: tauri::Runtime>(
         .connect_timeout(MODEL_DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(MODEL_DOWNLOAD_READ_TIMEOUT)
         .timeout(MODEL_DOWNLOAD_TOTAL_TIMEOUT)
+        .redirect(resources::safe_download_redirect_policy())
         .user_agent(format!("Glee/{} model-download", env!("CARGO_PKG_VERSION")))
         .build()?;
+    MODEL_DOWNLOAD_CANCELLED.store(false, Ordering::Release);
     let mut last_error = String::new();
     for attempt in 1..=MODEL_DOWNLOAD_ATTEMPTS {
-        MODEL_DOWNLOAD_CANCELLED.store(false, Ordering::Release);
+        if MODEL_DOWNLOAD_CANCELLED.load(Ordering::Acquire) {
+            return Err(AppError::Runtime("model download cancelled".to_string()));
+        }
         let _ = tokio::fs::remove_file(&temp_path).await;
         emit_model_download_progress(
             &app_handle,
@@ -373,6 +383,9 @@ async fn download_model<R: tauri::Runtime>(
                 attempt,
             );
             tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+            if MODEL_DOWNLOAD_CANCELLED.load(Ordering::Acquire) {
+                return Err(AppError::Runtime("model download cancelled".to_string()));
+            }
         }
     }
 
@@ -1040,7 +1053,11 @@ async fn export_character_card_png(
 }
 
 #[tauri::command]
-async fn save_text_file(path: String, content: String) -> AppResult<CharacterCardExportResponse> {
+async fn save_text_file<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
+    path: String,
+    content: String,
+) -> AppResult<CharacterCardExportResponse> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::Validation(
@@ -1063,30 +1080,66 @@ async fn save_text_file(path: String, content: String) -> AppResult<CharacterCar
             "file must be a .json, .md, or .txt file".to_string(),
         ));
     }
-    let parent_exists = output_path
+    let parent_dir = output_path
         .parent()
-        .is_some_and(|parent| parent.as_os_str().is_empty() || parent.is_dir());
-    if !parent_exists || output_path.is_dir() {
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent_dir.is_dir() || output_path.is_dir() {
         return Err(AppError::Validation(format!(
             "file location is invalid: {}",
             output_path.display()
         )));
     }
-    fs::write(&output_path, content)?;
-    Ok(CharacterCardExportResponse {
-        path: output_path.to_string_lossy().to_string(),
-    })
+    let canonical_parent = parent_dir.canonicalize().map_err(|error| {
+        AppError::Path(format!(
+            "failed to resolve file location {}: {error}",
+            parent_dir.display()
+        ))
+    })?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| AppError::Validation("file path must include a file name".to_string()))?;
+    let canonical_target = canonical_parent.join(file_name);
+    for protected in [
+        app_handle.path().app_data_dir().ok(),
+        app_handle.path().app_log_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(canonical_protected) = protected.canonicalize() {
+            if canonical_target.starts_with(&canonical_protected) {
+                return Err(AppError::Validation(
+                    "cannot write exported text files inside Glee's internal folders".to_string(),
+                ));
+            }
+        }
+    }
+    let result_path = output_path.to_string_lossy().to_string();
+    tauri::async_runtime::spawn_blocking(move || fs::write(&output_path, content))
+        .await
+        .map_err(|error| AppError::TaskJoin(error.to_string()))??;
+    Ok(CharacterCardExportResponse { path: result_path })
 }
 
 #[tauri::command]
 async fn read_local_image_data_url(path: String) -> AppResult<String> {
-    let image_path = canonicalize_local_image_path(&path)?;
-    let mime_type = infer_image_mime_type(&image_path)?;
-    let bytes = read_file_with_limit(&image_path, MAX_LOCAL_IMAGE_FILE_BYTES, "local image")?;
-    Ok(format!(
-        "data:{mime_type};base64,{}",
-        BASE64_STANDARD.encode(bytes)
-    ))
+    tauri::async_runtime::spawn_blocking(move || {
+        let image_path = canonicalize_local_image_path(&path)?;
+        let mime_type = infer_image_mime_type(&image_path)?;
+        let bytes = read_file_with_limit(&image_path, MAX_LOCAL_IMAGE_FILE_BYTES, "local image")?;
+        if !portraits::has_valid_local_image_magic(&bytes) {
+            return Err(AppError::Validation(
+                "selected file is not a valid image".to_string(),
+            ));
+        }
+        Ok(format!(
+            "data:{mime_type};base64,{}",
+            BASE64_STANDARD.encode(bytes)
+        ))
+    })
+    .await
+    .map_err(|error| AppError::TaskJoin(error.to_string()))?
 }
 
 #[tauri::command]
@@ -1618,6 +1671,7 @@ async fn start_runtime<R: tauri::Runtime>(
             },
         )
     };
+    let _start_guard = runtime_start_lock().lock().await;
     let plan = plan_chat_launch(&state.resources, performance_mode, manual_gpu_layers).await?;
     if !plan.backend.is_gpu() {
         return launch(&plan).await;
@@ -1636,21 +1690,36 @@ async fn start_runtime<R: tauri::Runtime>(
     } else {
         match launch(&plan).await {
             Ok(status) if known == Some(true) => return Ok(status),
-            Ok(status) => match gpu_check::verify(&status).await {
-                Ok(()) => {
-                    checks.put(&check_key, true);
-                    return Ok(status);
+            Ok(status) => {
+                let launch_generation = state.runtime_manager.current_generation();
+                match gpu_check::verify(&status).await {
+                    Ok(()) => {
+                        checks.put(&check_key, true);
+                        return Ok(status);
+                    }
+                    Err(detail) => {
+                        if state.runtime_manager.current_generation() != launch_generation {
+                            return Err(AppError::Runtime(
+                                "runtime start was cancelled by a newer lifecycle operation"
+                                    .to_string(),
+                            ));
+                        }
+                        eprintln!("GPU output check failed: {detail}");
+                        checks.put(&check_key, false);
+                        state.runtime_manager.stop().await?;
+                        format!(
+                            "The graphics processor gave unreadable replies ({detail}), so Glee is using the CPU."
+                        )
+                    }
                 }
-                Err(detail) => {
-                    eprintln!("GPU output check failed: {detail}");
-                    checks.put(&check_key, false);
-                    state.runtime_manager.stop().await?;
-                    format!(
-                        "The graphics processor gave unreadable replies ({detail}), so Glee is using the CPU."
-                    )
-                }
-            },
+            }
             Err(error) => {
+                if error
+                    .to_string()
+                    .contains("cancelled by a newer lifecycle operation")
+                {
+                    return Err(error);
+                }
                 state.runtime_manager.stop().await?;
                 format!("GPU startup failed, so Glee is using the CPU. Original error: {error}")
             }
@@ -1722,14 +1791,20 @@ async fn export_diagnostics_bundle<R: tauri::Runtime>(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<DiagnosticsExportResponse> {
     let state = state.handles().await?;
-    let _ = app_handle;
+    let app_log_dir = app_handle.path().app_log_dir().ok();
     let snapshot = build_diagnostics_snapshot(&state).await?;
     let runtime_log_source = snapshot.runtime.log_file.clone();
-    let path_redactions = diagnostics_path_redactions(&snapshot);
+    let mut path_redactions = diagnostics_path_redactions(&snapshot);
+    if let Some(log_dir) = app_log_dir.as_deref().and_then(|dir| dir.to_str()) {
+        push_diagnostics_path_redaction(&mut path_redactions, Some(log_dir), "<app-log-dir>");
+        finalize_diagnostics_redactions(&mut path_redactions);
+    }
     let export_snapshot = redact_diagnostics_snapshot(snapshot, &path_redactions);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
     let diagnostics_dir = state.app_data_dir.join("diagnostics").join(format!(
-        "glee-diagnostics-{}",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        "glee-diagnostics-{}-{}",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        &suffix[..8]
     ));
     fs::create_dir_all(&diagnostics_dir)?;
 
@@ -1814,11 +1889,21 @@ async fn create_database_backup(
 }
 
 #[tauri::command]
-async fn list_database_backups(
+async fn list_database_backups<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
     state: tauri::State<'_, AppState>,
 ) -> AppResult<Vec<DatabaseBackupRecord>> {
-    let state = state.handles().await?;
-    run_db_task(state.db.clone(), |database| database.list_backups()).await
+    if let Ok(initialized) = state.handles().await {
+        return run_db_task(initialized.db.clone(), |database| database.list_backups()).await;
+    }
+    let app_data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|error| AppError::Path(format!("failed to resolve app data dir: {error}")))?;
+    let backup_dir = app_data_dir.join("backups");
+    tauri::async_runtime::spawn_blocking(move || Database::list_backups_in_dir(&backup_dir))
+        .await
+        .map_err(|error| AppError::TaskJoin(error.to_string()))?
 }
 
 #[tauri::command]
@@ -1839,16 +1924,22 @@ async fn export_database_backup(
 }
 
 #[tauri::command]
-async fn import_database_backup(
+async fn import_database_backup<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
     state: tauri::State<'_, AppState>,
     input: ImportDatabaseBackupInput,
 ) -> AppResult<DatabaseBackupRecord> {
-    let state = state.handles().await?;
     let source = PathBuf::from(normalize_non_empty(&input.path, "backup file path")?);
-    run_db_maintenance_task(state.db.clone(), move |database| {
-        database.import_backup_file(&source)
-    })
-    .await
+    let db = match state.handles().await {
+        Ok(initialized) => initialized.db.clone(),
+        Err(_) => {
+            let app_data_dir = app_handle.path().app_data_dir().map_err(|error| {
+                AppError::Path(format!("failed to resolve app data dir: {error}"))
+            })?;
+            Database::uninitialized_for_restore(app_data_dir.join("glee.sqlite3"))
+        }
+    };
+    run_db_maintenance_task(db, move |database| database.import_backup_file(&source)).await
 }
 
 #[tauri::command]
@@ -1857,22 +1948,35 @@ async fn restore_database_backup<R: tauri::Runtime>(
     state: tauri::State<'_, AppState>,
     input: RestoreDatabaseBackupInput,
 ) -> AppResult<DatabaseRestoreResponse> {
-    let initialized = state.handles().await?;
     let file_name = normalize_non_empty(&input.file_name, "database backup file name")?;
+    let (db, embedding_service) = match state.handles().await {
+        Ok(initialized) => {
+            initialized.runtime_manager.stop().await?;
+            if let Some(service) = initialized.embedding_service.as_ref() {
+                service.stop().await?;
+            }
+            (
+                initialized.db.clone(),
+                initialized.embedding_service.clone(),
+            )
+        }
+        Err(_) => {
+            let app_data_dir = app_handle.path().app_data_dir().map_err(|error| {
+                AppError::Path(format!("failed to resolve app data dir: {error}"))
+            })?;
+            (
+                Database::uninitialized_for_restore(app_data_dir.join("glee.sqlite3")),
+                None,
+            )
+        }
+    };
 
-    initialized.runtime_manager.stop().await?;
-    if let Some(service) = initialized.embedding_service.as_ref() {
-        service.stop().await?;
-    }
-
-    let restored = run_db_maintenance_task(initialized.db.clone(), move |database| {
-        database.restore_backup(&file_name)
-    })
-    .await;
+    let restored =
+        run_db_maintenance_task(db, move |database| database.restore_backup(&file_name)).await;
     let (restored_from, safety_backup_path) = match restored {
         Ok(paths) => paths,
         Err(error) => {
-            if let Some(service) = initialized.embedding_service.as_ref() {
+            if let Some(service) = embedding_service.as_ref() {
                 service.resume();
             }
             return Err(error);
@@ -2273,6 +2377,15 @@ fn diagnostics_path_redactions(snapshot: &DiagnosticsSnapshot) -> Vec<(String, S
         (
             snapshot
                 .runtime
+                .log_file
+                .as_deref()
+                .and_then(|file| Path::new(file).parent())
+                .and_then(|parent| parent.to_str()),
+            "<app-log-dir>",
+        ),
+        (
+            snapshot
+                .runtime
                 .selection
                 .as_ref()
                 .map(|selection| selection.binary_path.as_str()),
@@ -2301,10 +2414,21 @@ fn diagnostics_path_redactions(snapshot: &DiagnosticsSnapshot) -> Vec<(String, S
         "<temp>",
     );
 
+    finalize_diagnostics_redactions(&mut redactions);
+    redactions
+}
+
+fn finalize_diagnostics_redactions(redactions: &mut Vec<(String, String)>) {
     redactions.sort_by(|left, right| right.0.len().cmp(&left.0.len()));
     let mut seen = HashSet::new();
-    redactions.retain(|(path, _)| path.len() > 1 && seen.insert(path.clone()));
-    redactions
+    redactions.retain(|(path, _)| {
+        let key = if cfg!(windows) {
+            path.to_ascii_lowercase()
+        } else {
+            path.clone()
+        };
+        path.len() > 1 && seen.insert(key)
+    });
 }
 
 fn push_diagnostics_path_redaction(
@@ -2332,8 +2456,38 @@ fn redact_diagnostics_text(value: &str, redactions: &[(String, String)]) -> Stri
     redactions
         .iter()
         .fold(value.to_string(), |redacted, (path, replacement)| {
-            redacted.replace(path, replacement)
+            if cfg!(windows) {
+                replace_ascii_case_insensitive(&redacted, path, replacement)
+            } else {
+                redacted.replace(path, replacement)
+            }
         })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_haystack = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut output = String::with_capacity(haystack.len());
+    let mut cursor = 0;
+    while let Some(offset) = lower_haystack[cursor..].find(&lower_needle) {
+        let match_start = cursor + offset;
+        output.push_str(&haystack[cursor..match_start]);
+        output.push_str(replacement);
+        cursor = match_start + lower_needle.len();
+    }
+    output.push_str(&haystack[cursor..]);
+    output
+}
+
+fn is_diagnostics_safe_setting_key(key: &str) -> bool {
+    matches!(key, "active_model_id" | "theme")
+        || key.starts_with("runtime.")
+        || key.starts_with("updates.")
+        || key.starts_with("ui.")
 }
 
 fn redact_diagnostics_snapshot(
@@ -2391,6 +2545,9 @@ fn redact_diagnostics_snapshot(
         check.detail = redact_diagnostics_text(&check.detail, redactions);
         check.path = check.path.as_ref().map(|_| "<local-path>".to_string());
     }
+    snapshot
+        .settings
+        .retain(|setting| is_diagnostics_safe_setting_key(&setting.key));
     for setting in &mut snapshot.settings {
         setting.value = redact_diagnostics_text(&setting.value, redactions);
     }
@@ -2821,12 +2978,13 @@ async fn download_model_to_temp<R: tauri::Runtime>(
         }
         ensure_model_download_space(models_dir, total_bytes)?;
     } else {
-        ensure_model_download_space(models_dir, MODEL_DOWNLOAD_MAX_BYTES)?;
+        ensure_model_download_space(models_dir, MODEL_DOWNLOAD_DISK_HEADROOM_BYTES)?;
     }
 
     let mut file = tokio::fs::File::create(temp_path).await?;
     let mut hasher = Sha256::new();
     let mut received = 0_u64;
+    let mut last_progress_emit = std::time::Instant::now();
     while let Some(chunk) = response
         .chunk()
         .await
@@ -2853,14 +3011,19 @@ async fn download_model_to_temp<R: tauri::Runtime>(
         }
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
-        emit_model_download_progress(
-            app_handle,
-            "downloading",
-            file_name,
-            received,
-            total_bytes,
-            attempt,
-        );
+        if received == chunk.len() as u64
+            || last_progress_emit.elapsed() >= MODEL_DOWNLOAD_PROGRESS_INTERVAL
+        {
+            last_progress_emit = std::time::Instant::now();
+            emit_model_download_progress(
+                app_handle,
+                "downloading",
+                file_name,
+                received,
+                total_bytes,
+                attempt,
+            );
+        }
     }
     file.flush().await?;
     drop(file);
@@ -3621,66 +3784,111 @@ fn normalize_runtime_extra_args(args: Vec<String>) -> Vec<String> {
 }
 
 fn validate_runtime_extra_args(args: &[String]) -> AppResult<()> {
-    const RESERVED_FLAGS: &[&str] = &[
-        "-m",
-        "--model",
-        "-mu",
-        "--model-url",
-        "--host",
-        "--port",
-        "--path",
-        "--api-key",
-        "--api-key-file",
-        "--ssl-key-file",
-        "--ssl-cert-file",
-        "--webui",
-        "--no-webui",
-        "--metrics",
-        "--slots",
-        "--embedding",
-        "--reranking",
-        "--log-file",
-        "--log-colors",
-        "--log-prefix",
-        "--log-timestamps",
-        "--verbose",
-        "--verbosity",
-        "-v",
-        "--spec-type",
-        "--spec-draft-model",
-        "--spec-draft-n-max",
-        "--fit",
-        "--parallel",
-        "-c",
-        "--ctx-size",
-        "--cache-ram",
-        "--no-warmup",
-        "--warmup",
-        "-ngl",
-        "--n-gpu-layers",
-        "--gpu-layers",
-        "-dev",
-        "--device",
-        "--no-slots",
-        "--cors-origins",
-        "--api-prefix",
-        "--media-path",
-        "--models-dir",
-        "--slot-save-path",
-        "--props",
+    const VALUE_FLAGS: &[&str] = &[
+        "-t",
+        "--threads",
+        "-tb",
+        "--threads-batch",
+        "-b",
+        "--batch-size",
+        "-ub",
+        "--ubatch-size",
+        "-ctk",
+        "--cache-type-k",
+        "-ctv",
+        "--cache-type-v",
+        "-s",
+        "--seed",
+        "--temp",
+        "--top-k",
+        "--top-p",
+        "--min-p",
+        "--repeat-penalty",
+        "--rope-scaling",
+        "--rope-freq-base",
+        "--rope-freq-scale",
+        "--numa",
+        "--prio",
+        "--poll",
+    ];
+    const OPTIONAL_VALUE_FLAGS: &[&str] = &["-fa", "--flash-attn"];
+    const BOOL_FLAGS: &[&str] = &[
+        "--mlock",
+        "--no-mmap",
+        "--no-kv-offload",
+        "--cont-batching",
+        "--no-cont-batching",
     ];
 
+    let mut expect_value = false;
+    let mut optional_value = false;
     for argument in args {
-        let flag = argument
-            .split_once('=')
-            .map(|(name, _)| name)
-            .unwrap_or(argument)
-            .to_ascii_lowercase();
-        if RESERVED_FLAGS.contains(&flag.as_str()) {
+        let trimmed = argument.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if expect_value {
+            if trimmed.starts_with('-') {
+                return Err(AppError::Validation(format!(
+                    "runtime argument {trimmed:?} was provided where a flag value was expected"
+                )));
+            }
+            expect_value = false;
+            optional_value = false;
+            continue;
+        }
+        if optional_value && !trimmed.starts_with('-') {
+            optional_value = false;
+            continue;
+        }
+        optional_value = false;
+        if !trimmed.starts_with('-') {
             return Err(AppError::Validation(format!(
-                "runtime argument {argument:?} is managed by Glee and cannot be overridden"
+                "unexpected runtime argument {trimmed:?}"
             )));
         }
+
+        let (raw_flag, inline_value) = match trimmed.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (trimmed, None),
+        };
+        let flag = raw_flag.to_ascii_lowercase();
+        if VALUE_FLAGS.contains(&flag.as_str()) {
+            if let Some(value) = inline_value {
+                if value.trim().is_empty() {
+                    return Err(AppError::Validation(format!(
+                        "runtime argument {trimmed:?} is missing a value"
+                    )));
+                }
+            } else {
+                expect_value = true;
+            }
+        } else if OPTIONAL_VALUE_FLAGS.contains(&flag.as_str()) {
+            if let Some(value) = inline_value {
+                if value.trim().is_empty() {
+                    return Err(AppError::Validation(format!(
+                        "runtime argument {trimmed:?} is missing a value"
+                    )));
+                }
+            } else {
+                optional_value = true;
+            }
+        } else if BOOL_FLAGS.contains(&flag.as_str()) {
+            if inline_value.is_some() {
+                return Err(AppError::Validation(format!(
+                    "runtime flag {trimmed:?} does not accept a value"
+                )));
+            }
+        } else {
+            return Err(AppError::Validation(format!(
+                "runtime argument {argument:?} is not in Glee's allowed tuning flags"
+            )));
+        }
+    }
+    if expect_value {
+        return Err(AppError::Validation(
+            "runtime arguments ended before a required flag value".to_string(),
+        ));
     }
     Ok(())
 }
@@ -4085,6 +4293,11 @@ mod tests {
             "--ctx-size",
             "-ngl",
             "--no-warmup",
+            "--embeddings",
+            "--lora",
+            "-hf",
+            "--chat-template-file",
+            "--verbose-prompt",
         ] {
             assert!(matches!(
                 validate_runtime_extra_args(&[argument.to_string()]),

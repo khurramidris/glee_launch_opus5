@@ -438,21 +438,35 @@ pub async fn probe_devices(binary: &Path) -> Vec<DetectedGpuDevice> {
     }
     #[cfg(target_os = "windows")]
     command.creation_flags(CREATE_NO_WINDOW);
-    let devices = match tokio::time::timeout(DEVICE_PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => parse_device_list(&String::from_utf8_lossy(&output.stdout)),
-        Ok(Err(error)) => {
-            eprintln!("GPU probe could not start {}: {error}", binary.display());
-            Vec::new()
-        }
-        Err(_) => {
-            eprintln!("GPU probe timed out for {}", binary.display());
-            Vec::new()
-        }
-    };
-    cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(binary.to_path_buf(), devices.clone());
+    let (devices, should_cache) =
+        match tokio::time::timeout(DEVICE_PROBE_TIMEOUT, command.output()).await {
+            Ok(Ok(output)) if output.status.success() => (
+                parse_device_list(&String::from_utf8_lossy(&output.stdout)),
+                true,
+            ),
+            Ok(Ok(output)) => {
+                eprintln!(
+                    "GPU probe {} exited with status {}",
+                    binary.display(),
+                    output.status
+                );
+                (Vec::new(), false)
+            }
+            Ok(Err(error)) => {
+                eprintln!("GPU probe could not start {}: {error}", binary.display());
+                (Vec::new(), false)
+            }
+            Err(_) => {
+                eprintln!("GPU probe timed out for {}", binary.display());
+                (Vec::new(), false)
+            }
+        };
+    if should_cache {
+        cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(binary.to_path_buf(), devices.clone());
+    }
     devices
 }
 

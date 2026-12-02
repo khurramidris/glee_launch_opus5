@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -70,7 +70,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing = transaction
             .query_row(
@@ -215,7 +215,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing = transaction
             .query_row(
@@ -344,7 +344,7 @@ impl Database {
             .map(ToOwned::to_owned);
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let chat_exists: i64 =
             transaction.query_row("SELECT COUNT(1) FROM chats WHERE id = ?1", [id], |row| {
                 row.get(0)
@@ -400,7 +400,7 @@ impl Database {
             .map(ToOwned::to_owned);
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let exists: i64 =
             transaction.query_row("SELECT COUNT(1) FROM chats WHERE id = ?1", [id], |row| {

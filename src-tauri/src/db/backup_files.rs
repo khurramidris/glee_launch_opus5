@@ -3,13 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::Connection;
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
 use crate::types::DatabaseBackupRecord;
 
 use super::{
-    database_backup_record, open_read_only_database, prune_database_backups, resolve_backup_path,
+    copy_database, database_backup_record, open_read_only_database, prune_database_backups,
+    remove_database_files, resolve_backup_path, validate_database_integrity,
     validate_restore_source, Database, MANUAL_BACKUP_RETENTION,
 };
 
@@ -28,14 +30,39 @@ impl Database {
                 "backup copies must be saved as a .sqlite3 file".to_string(),
             ));
         }
-        let parent_exists = destination
+        let parent_dir = destination
             .parent()
-            .is_some_and(|parent| parent.as_os_str().is_empty() || parent.is_dir());
-        if !parent_exists || destination.is_dir() {
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent_dir.is_dir() || destination.is_dir() {
             return Err(AppError::Validation(format!(
                 "backup location is invalid: {}",
                 destination.display()
             )));
+        }
+        let canonical_parent = parent_dir.canonicalize().map_err(|error| {
+            AppError::Path(format!(
+                "failed to resolve backup destination {}: {error}",
+                parent_dir.display()
+            ))
+        })?;
+        let target_name = destination.file_name().ok_or_else(|| {
+            AppError::Validation("backup location must include a file name".to_string())
+        })?;
+        let canonical_target = canonical_parent.join(target_name);
+        if let Ok(live_path) = self.path.canonicalize() {
+            if canonical_target == live_path {
+                return Err(AppError::Validation(
+                    "cannot overwrite the live database file".to_string(),
+                ));
+            }
+        }
+        if let Ok(backup_dir) = self.backup_dir().canonicalize() {
+            if canonical_target.starts_with(&backup_dir) {
+                return Err(AppError::Validation(
+                    "choose a location outside Glee's internal backups folder".to_string(),
+                ));
+            }
         }
         std::fs::copy(&source, destination)?;
         Ok(destination.to_path_buf())
@@ -50,12 +77,9 @@ impl Database {
                 source.display()
             )));
         }
-        {
-            let connection = open_read_only_database(source).map_err(|_| {
-                AppError::Validation("selected file is not a Glee backup".to_string())
-            })?;
-            validate_restore_source(&connection)?;
-        }
+        let source_connection = open_read_only_database(source)
+            .map_err(|_| AppError::Validation("selected file is not a Glee backup".to_string()))?;
+        validate_restore_source(&source_connection)?;
 
         let backup_dir = self.backup_dir();
         std::fs::create_dir_all(&backup_dir)?;
@@ -64,7 +88,17 @@ impl Database {
             "glee-{IMPORTED_REASON}-{timestamp}-{}.sqlite3",
             Uuid::new_v4()
         ));
-        std::fs::copy(source, &target)?;
+        let copy_result = (|| -> AppResult<()> {
+            let mut destination = Connection::open(&target)?;
+            copy_database(&source_connection, &mut destination)?;
+            destination.pragma_update(None, "journal_mode", "DELETE")?;
+            validate_database_integrity(&destination)?;
+            validate_restore_source(&destination)
+        })();
+        if let Err(error) = copy_result {
+            remove_database_files(&target);
+            return Err(error);
+        }
         prune_database_backups(
             &backup_dir,
             IMPORTED_REASON,

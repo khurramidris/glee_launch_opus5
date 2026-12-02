@@ -28,7 +28,7 @@ use reqwest::{header, redirect, Client, StatusCode, Url};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::errors::{AppError, AppResult};
@@ -47,13 +47,20 @@ const MAX_REDIRECTS: usize = 5;
 const DEFAULT_HOSTS: [&str; 3] = [
     "github.com",
     "objects.githubusercontent.com",
-    "*.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 ];
 const AUTO_CHECK_KEY: &str = "updates.autoCheck";
 const SKIPPED_VERSION_KEY: &str = "updates.skippedVersion";
 
+#[derive(Debug, Clone)]
+struct VerifiedInstaller {
+    path: PathBuf,
+    sha256: String,
+    size_bytes: u64,
+}
+
 static ACTIVE_DOWNLOAD: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-static DOWNLOADED_INSTALLER: Mutex<Option<PathBuf>> = Mutex::new(None);
+static DOWNLOADED_INSTALLER: Mutex<Option<VerifiedInstaller>> = Mutex::new(None);
 
 // ---------------------------------------------------------------- types
 
@@ -306,7 +313,9 @@ fn parse_version(value: &str) -> Option<Version> {
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !value.bytes().all(|byte| byte == b'0')
 }
 
 fn is_safe_file_name(value: &str, extension: &str) -> bool {
@@ -549,6 +558,14 @@ impl Drop for DownloadGuard {
             *active = None;
         }
     }
+}
+
+fn updates_dir<R: Runtime>(app_handle: &AppHandle<R>) -> PathBuf {
+    app_handle
+        .path()
+        .app_data_dir()
+        .map(|dir| dir.join("updates"))
+        .unwrap_or_else(|_| downloads_dir())
 }
 
 fn downloads_dir() -> PathBuf {
@@ -830,7 +847,7 @@ fn should_quit_after_install() -> bool {
 fn opener_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
     let path = path.as_os_str().to_owned();
     if cfg!(windows) {
-        ("cmd", vec!["/C".into(), "start".into(), "".into(), path])
+        ("explorer", vec![path])
     } else if cfg!(target_os = "macos") {
         ("open", vec![path])
     } else {
@@ -839,6 +856,17 @@ fn opener_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
 }
 
 fn open_installer(path: &Path) -> AppResult<()> {
+    #[cfg(windows)]
+    if path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("exe"))
+    {
+        return std::process::Command::new(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| AppError::Download(format!("Could not open the installer: {error}")));
+    }
     let (program, args) = opener_command(path);
     let mut command = std::process::Command::new(program);
     command.args(args);
@@ -851,6 +879,20 @@ fn open_installer(path: &Path) -> AppResult<()> {
         .spawn()
         .map(|_| ())
         .map_err(|error| AppError::Download(format!("Could not open the installer: {error}")))
+}
+
+async fn verify_installer_integrity(installer: &VerifiedInstaller) -> AppResult<()> {
+    let (hasher, size) = hash_file(&installer.path).await.map_err(|error| {
+        AppError::Download(format!("Could not verify the downloaded update: {error}"))
+    })?;
+    if size != installer.size_bytes || hex(&hasher.finalize()) != installer.sha256 {
+        let _ = tokio::fs::remove_file(&installer.path).await;
+        return Err(AppError::Download(
+            "The downloaded update failed its integrity check before install. Download it again."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Only the file this module verified may be launched.
@@ -938,16 +980,14 @@ pub async fn download_update(app_handle: AppHandle) -> AppResult<String> {
     })?;
     let (cancel, _guard) = DownloadGuard::begin()?;
     let client = build_client(&source.policy, None)?;
-    let path = download_asset(
-        &client,
-        &asset,
-        &downloads_dir(),
-        &cancel,
-        &AppSink(app_handle),
-    )
-    .await?;
+    let target_dir = updates_dir(&app_handle);
+    let path = download_asset(&client, &asset, &target_dir, &cancel, &AppSink(app_handle)).await?;
     if let Ok(mut recorded) = DOWNLOADED_INSTALLER.lock() {
-        *recorded = Some(path.clone());
+        *recorded = Some(VerifiedInstaller {
+            path: path.clone(),
+            sha256: asset.sha256.clone(),
+            size_bytes: asset.size_bytes,
+        });
     }
     Ok(path.to_string_lossy().into_owned())
 }
@@ -972,7 +1012,11 @@ pub async fn install_update(path: String) -> AppResult<InstallOutcome> {
         .lock()
         .map_err(|_| AppError::Runtime("update state was poisoned".to_string()))?
         .clone();
-    let installer = validate_installer_path(&path, recorded.as_deref())?;
+    let installer =
+        validate_installer_path(&path, recorded.as_ref().map(|item| item.path.as_path()))?;
+    if let Some(verified) = recorded.as_ref() {
+        verify_installer_integrity(verified).await?;
+    }
     open_installer(&installer)?;
     Ok(InstallOutcome {
         should_quit: should_quit_after_install(),
@@ -1535,5 +1579,25 @@ mod tests {
         assert!(!program.is_empty());
         assert_eq!(args.last().unwrap(), "/tmp/Glee.dmg");
         assert_eq!(should_quit_after_install(), cfg!(windows));
+    }
+
+    #[test]
+    fn verify_installer_integrity_rejects_post_download_tampering() {
+        let dir = temp_dir("tamper");
+        let file = dir.join("Glee_9.0.0_x64-setup.exe");
+        let original = b"verified installer payload";
+        std::fs::write(&file, original).unwrap();
+        let verified = VerifiedInstaller {
+            path: file.clone(),
+            sha256: sha_of(original),
+            size_bytes: original.len() as u64,
+        };
+        block_on(verify_installer_integrity(&verified)).expect("intact file should verify");
+
+        std::fs::write(&file, b"tampered installer payload").unwrap();
+        let error = block_on(verify_installer_integrity(&verified))
+            .expect_err("tampered installer must be rejected");
+        assert!(error.to_string().contains("integrity check"));
+        assert!(!file.exists());
     }
 }

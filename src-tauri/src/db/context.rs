@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::{params, params_from_iter, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -66,7 +66,7 @@ impl Database {
         let clean_enabled = enabled.unwrap_or(true);
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let clean_character_id = if clean_scope == "character" {
             let id = if let Some(character_id) = character_id {
@@ -135,7 +135,7 @@ impl Database {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing = transaction
             .query_row(

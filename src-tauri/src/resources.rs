@@ -15,7 +15,7 @@
 //! checked against the pinned hash before it is used.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -272,12 +272,17 @@ pub struct InstalledRuntime {
     pub entrypoint: PathBuf,
 }
 
+static RECORD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn shared_record_lock() -> &'static Mutex<()> {
+    RECORD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 #[derive(Clone)]
 pub struct Resources {
     root: PathBuf,
     manifest: Arc<ResourceManifest>,
     platform: String,
-    record_lock: Arc<Mutex<()>>,
 }
 
 impl Resources {
@@ -305,7 +310,6 @@ impl Resources {
             root,
             manifest: Arc::new(manifest),
             platform,
-            record_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -459,6 +463,13 @@ impl Resources {
     }
 
     fn read_record(&self) -> InstalledRecord {
+        let _guard = shared_record_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.read_record_unlocked()
+    }
+
+    fn read_record_unlocked(&self) -> InstalledRecord {
         fs::read(self.record_path())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -466,11 +477,10 @@ impl Resources {
     }
 
     fn update_record(&self, update: impl FnOnce(&mut InstalledRecord)) -> AppResult<()> {
-        let _guard = self
-            .record_lock
+        let _guard = shared_record_lock()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut record = self.read_record();
+        let mut record = self.read_record_unlocked();
         update(&mut record);
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
@@ -959,6 +969,9 @@ impl Resources {
                 }
                 Err(failure) => {
                     job.ensure_not_cancelled()?;
+                    // Drop partial bytes from a failing mirror/source before trying the
+                    // next URL so corrupt prefix data cannot poison Range resume.
+                    let _ = fs::remove_file(&part);
                     errors.push(format!(
                         "{}: {}",
                         url.host_str().unwrap_or("source"),
@@ -1130,6 +1143,74 @@ impl DownloadFailure {
     }
 }
 
+pub(crate) fn safe_download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.stop();
+        }
+        let target = attempt.url();
+        if attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme() == "https")
+            && target.scheme() != "https"
+        {
+            return attempt.error("downgrade from HTTPS during redirect is not allowed");
+        }
+        if !matches!(target.scheme(), "https" | "http") {
+            return attempt.error("redirect scheme is not allowed");
+        }
+        let is_loopback_host = |host: Option<&str>| -> bool {
+            let Some(host) = host else {
+                return false;
+            };
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        };
+        let started_on_loopback = attempt
+            .previous()
+            .iter()
+            .all(|prev| is_loopback_host(prev.host_str()));
+        if let Some(host) = target.host_str() {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let lower = trimmed.to_ascii_lowercase();
+            let restricted_name = lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal");
+            let restricted_ip = trimmed
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_private()
+                            || v4.is_loopback()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                            || v4.is_broadcast()
+                            || v4.is_documentation()
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        let seg0 = v6.segments()[0];
+                        v6.is_loopback()
+                            || v6.is_unspecified()
+                            || (seg0 & 0xfe00) == 0xfc00
+                            || (seg0 & 0xffc0) == 0xfe80
+                    }
+                });
+            if (restricted_name || restricted_ip)
+                && !(started_on_loopback && is_loopback_host(Some(host)))
+            {
+                return attempt
+                    .error("redirect to private or local network address is not allowed");
+            }
+        }
+        attempt.follow()
+    })
+}
+
 fn shared_http_client() -> AppResult<Client> {
     HTTP_CLIENT
         .get_or_init(|| {
@@ -1139,6 +1220,7 @@ fn shared_http_client() -> AppResult<Client> {
                 // model. A stalled transfer is caught by the read timeout and
                 // resumed with a Range request.
                 .read_timeout(Duration::from_secs(45))
+                .redirect(safe_download_redirect_policy())
                 .user_agent(format!("Glee/{}", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map_err(|error| error.to_string())
@@ -1384,11 +1466,22 @@ fn install_runtime_archive(archive: &Path, target: &Path, runtime: &RuntimeAsset
         return Err(error);
     }
     if target.exists() {
-        fs::remove_dir_all(target)?;
+        let backup = parent.join(format!(".old-{}-{}", runtime.id, Uuid::new_v4()));
+        fs::rename(target, &backup)?;
+        if let Err(error) = fs::rename(&staging, target) {
+            let _ = fs::rename(&backup, target);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        fs::rename(&staging, target)?;
     }
-    fs::rename(&staging, target)?;
     Ok(())
 }
+
+const MAX_ARCHIVE_ENTRIES: usize = 2048;
+const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 fn extract_zip(archive: &Path, destination: &Path) -> AppResult<()> {
     let file = File::open(archive)?;
@@ -1397,8 +1490,14 @@ fn extract_zip(archive: &Path, destination: &Path) -> AppResult<()> {
             "the downloaded AI engine archive is damaged: {error}"
         ))
     })?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(AppError::Download(
+            "the AI engine archive contains too many entries".to_string(),
+        ));
+    }
+    let mut total_bytes = 0_u64;
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|error| {
+        let entry = zip.by_index(index).map_err(|error| {
             AppError::Download(format!(
                 "the downloaded AI engine archive is damaged: {error}"
             ))
@@ -1417,12 +1516,24 @@ fn extract_zip(archive: &Path, destination: &Path) -> AppResult<()> {
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
+        let remaining = MAX_ARCHIVE_EXTRACTED_BYTES.saturating_sub(total_bytes);
         let mut out = File::create(&output)?;
-        io::copy(&mut entry, &mut out)?;
         #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
+        let unix_mode = entry.unix_mode();
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let copied = io::copy(&mut limited, &mut out)?;
+        total_bytes = total_bytes
+            .checked_add(copied)
+            .ok_or_else(|| AppError::Download("archive extraction size overflow".to_string()))?;
+        if total_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
+            return Err(AppError::Download(
+                "the AI engine archive exceeds the extraction size limit".to_string(),
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&output, fs::Permissions::from_mode(mode & 0o777))?;
+            fs::set_permissions(&output, fs::Permissions::from_mode(mode & 0o755))?;
         }
     }
     Ok(())
@@ -1432,9 +1543,18 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> AppResult<()> {
     let file = File::open(archive)?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut tar = tar::Archive::new(decoder);
-    tar.set_preserve_permissions(true);
+    tar.set_preserve_permissions(false);
     tar.set_overwrite(true);
+    let mut entry_count = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut symlinks = HashSet::<PathBuf>::new();
     for entry in tar.entries()? {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(AppError::Download(
+                "the AI engine archive contains too many entries".to_string(),
+            ));
+        }
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         if path.components().any(|component| {
@@ -1448,9 +1568,22 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> AppResult<()> {
                 path.display()
             )));
         }
+        let mut ancestor = path.parent();
+        while let Some(parent) = ancestor {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if symlinks.contains(parent) {
+                return Err(AppError::Download(format!(
+                    "the AI engine archive traverses a symlink directory: {}",
+                    path.display()
+                )));
+            }
+            ancestor = parent.parent();
+        }
         let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
-            // Links must stay inside the archive (llama.cpp ships versioned
+        if kind.is_symlink() {
+            // Symlinks must stay inside the archive (llama.cpp ships versioned
             // shared-library symlinks such as libllama.dylib -> libllama.0.dylib).
             let target = entry.link_name()?.ok_or_else(|| {
                 AppError::Download("the AI engine archive has an empty link".to_string())
@@ -1462,6 +1595,28 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> AppResult<()> {
                     path.display()
                 )));
             }
+            symlinks.insert(path.clone());
+        } else if kind.is_hard_link() {
+            let target = entry.link_name()?.ok_or_else(|| {
+                AppError::Download("the AI engine archive has an empty link".to_string())
+            })?;
+            // Tar hard-link targets are relative to the archive root, not path.parent().
+            if target.is_absolute() || !stays_within(&target) {
+                return Err(AppError::Download(format!(
+                    "the AI engine archive has a hard link that leaves its folder: {}",
+                    path.display()
+                )));
+            }
+        } else if kind.is_file() {
+            let size = entry.header().size()?;
+            total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
+                AppError::Download("archive extraction size overflow".to_string())
+            })?;
+            if total_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
+                return Err(AppError::Download(
+                    "the AI engine archive exceeds the extraction size limit".to_string(),
+                ));
+            }
         }
         // unpack_in re-checks that every written path stays under destination.
         if !entry.unpack_in(destination)? {
@@ -1469,6 +1624,14 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> AppResult<()> {
                 "the AI engine archive contains an unsafe path: {}",
                 path.display()
             )));
+        }
+        #[cfg(unix)]
+        if kind.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(mode) = entry.header().mode() {
+                let target_path = destination.join(&path);
+                let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o755));
+            }
         }
     }
     Ok(())
@@ -1680,13 +1843,27 @@ fn relative_to(root: &Path, path: &Path) -> String {
 }
 
 /// Atomically replaces `destination` with `source` (same volume).
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
         Err(_) if destination.exists() => {
-            // Windows refuses to rename over an existing file.
-            fs::remove_file(destination)?;
-            fs::rename(source, destination)
+            // Windows refuses to rename over an existing file; move the old
+            // file aside first so a rename failure restores the prior state.
+            let backup = destination.with_file_name(format!(
+                ".{}.bak-{}",
+                destination
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file"),
+                Uuid::new_v4()
+            ));
+            fs::rename(destination, &backup)?;
+            if let Err(error) = fs::rename(source, destination) {
+                let _ = fs::rename(&backup, destination);
+                return Err(error);
+            }
+            let _ = fs::remove_file(&backup);
+            Ok(())
         }
         Err(error) => Err(error),
     }
