@@ -1106,12 +1106,8 @@ function containsTemplatePlaceholderLeak(reply: string): boolean {
     new RegExp(`\\{\\s*(?:${placeholderNames})\\s*\\}`, "i").test(
       reply,
     ) ||
-    new RegExp(
-      `<\\s*(?:${placeholderNames}|[A-Z][A-Z0-9_ -]{1,38})\\s*>`,
-      "i",
-    ).test(
-      reply,
-    ) ||
+    new RegExp(`<\\s*(?:${placeholderNames})\\s*>`, "i").test(reply) ||
+    /<\s*[A-Z][A-Z0-9_ -]{1,38}\s*>/.test(reply) ||
     new RegExp(`%\\s*(?:${placeholderNames})\\s*%`, "i").test(
       reply,
     ) ||

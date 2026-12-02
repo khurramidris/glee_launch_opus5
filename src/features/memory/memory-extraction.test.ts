@@ -489,4 +489,55 @@ describe("maybeExtractMemories", () => {
     ).toEqual({ status: "skipped", reason: "error" });
     expect(warn).toHaveBeenCalledTimes(3);
   });
+
+  it("extractJsonObject skips decoy brace blocks in leading prose", () => {
+    const raw = 'Note {placeholder} about the scene: {"add":[{"scope":"user","content":"Sam likes tea"}],"update":[],"remove":[]}';
+    expect(extractJsonObject(raw)).toBe(
+      '{"add":[{"scope":"user","content":"Sam likes tea"}],"update":[],"remove":[]}',
+    );
+  });
+
+  it("does not permanently disable json mode on 429 or context-overflow 400 errors", async () => {
+    mocks.getMemoryExtractionBatch.mockResolvedValue(batch());
+    mocks.runtimeFetch
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockResolvedValueOnce(new Response('{"error":{"type":"exceed_context_size"}}', { status: 400 }))
+      .mockResolvedValueOnce(completion('{"add":[]}'));
+    mocks.storeMemoryExtraction.mockResolvedValue(emptyOutcome);
+
+    expect(await maybeExtractMemories({ chatId: "chat-1" })).toEqual({
+      status: "skipped",
+      reason: "error",
+    });
+    expect(await maybeExtractMemories({ chatId: "chat-1", now: () => Date.now() + 10_000_000 })).toEqual({
+      status: "skipped",
+      reason: "error",
+    });
+    expect((await maybeExtractMemories({ chatId: "chat-2" })).status).toBe("stored");
+
+    const thirdBody = JSON.parse(String((mocks.runtimeFetch.mock.calls[2] as [string, RequestInit])[1].body));
+    expect(thirdBody.response_format).toEqual({ type: "json_object" });
+  });
+
+  it("fits oversized memory extraction prompts within the context window budget", async () => {
+    const longMessages = Array.from({ length: 40 }, (_, index) => ({
+      id: `msg-${index}`,
+      chatId: "chat-1",
+      role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `Turn ${index}: ` + "long story context ".repeat(100),
+      createdAt: "2000-01-01T00:00:00.000Z",
+    }));
+    mocks.getMemoryExtractionBatch.mockResolvedValue(batch({ messages: longMessages }));
+    mocks.runtimeFetch.mockResolvedValue(completion('{"add":[]}'));
+    mocks.storeMemoryExtraction.mockResolvedValue(emptyOutcome);
+
+    const result = await maybeExtractMemories({ chatId: "chat-1" });
+    expect(result.status).toBe("stored");
+    const body = JSON.parse(String((mocks.runtimeFetch.mock.calls[0] as [string, RequestInit])[1].body)) as {
+      messages: Array<{ content: string }>;
+      max_tokens: number;
+    };
+    expect(body.max_tokens).toBe(600);
+    expect(body.messages[1]?.content).toContain("earlier content clipped");
+  });
 });

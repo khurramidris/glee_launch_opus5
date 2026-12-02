@@ -249,7 +249,6 @@ const GROUP_CUE_STOPWORDS = new Set([
   "wanna",
   "naughty",
   "naughtily",
-  "naughilty",
   "what",
   "when",
   "with",

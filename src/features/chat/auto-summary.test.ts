@@ -302,4 +302,26 @@ describe("maybeUpdateAutoSummary", () => {
     });
     expect(chatStore.getState().memoryByChat["chat-1"]).toBeUndefined();
   });
+
+  it("fits oversized summary prompts within the context window budget", async () => {
+    const longMessages = Array.from({ length: 40 }, (_, index) => ({
+      id: `msg-${index}`,
+      chatId: "chat-1",
+      role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `Turn ${index}: ` + "detailed scene chronicle ".repeat(100),
+      createdAt: "2000-01-01T00:00:00.000Z",
+    }));
+    mocks.getAutoSummaryBatch.mockResolvedValue(batch({ messages: longMessages }));
+    mocks.runtimeFetch.mockResolvedValue(completion("They sail at dawn together."));
+    mocks.storeAutoSummary.mockResolvedValue(storedMemory);
+
+    const result = await maybeUpdateAutoSummary({ chatId: "chat-1" });
+    expect(result.status).toBe("updated");
+    const body = JSON.parse(String((mocks.runtimeFetch.mock.calls[0] as [string, RequestInit])[1].body)) as {
+      messages: Array<{ content: string }>;
+      max_tokens: number;
+    };
+    expect(body.max_tokens).toBe(220);
+    expect(body.messages[1]?.content).toContain("earlier content clipped");
+  });
 });

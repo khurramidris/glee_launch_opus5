@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => {
     setMessagesByChat: vi.fn(),
     setParticipantsByChat: vi.fn(),
     setComposerInput: vi.fn(),
+    beforeSend: vi.fn(async (draft: { chatId: string; text: string }) => ({ draft })),
   };
 });
 
@@ -48,7 +49,7 @@ vi.mock("../../api/tauri", () => ({
 
 vi.mock("../../extensions-runtime", () => ({
   extensionRegistry: {
-    beforeSend: async (draft: { chatId: string; text: string }) => ({ draft }),
+    beforeSend: mocks.beforeSend,
     transformPromptNotes: async (notes: string[]) => ({ notes, added: [] }),
     afterReply: async () => undefined,
   },
@@ -232,10 +233,20 @@ describe("reply queue speaker selection", () => {
       createdAt: "",
       ...payload,
     }));
-    mocks.prepareResponseRequest.mockImplementation(() => ({
-      context: { latestUserMessage: "hi" },
-      runtimeRequest: { model: "m", messages: [], stream: true, max_tokens: 300 },
-    }));
+    mocks.prepareResponseRequest.mockImplementation(() => {
+      const runtimeRequest = { model: "m", messages: [], stream: true, max_tokens: 300 };
+      return {
+        context: { latestUserMessage: "hi" },
+        compiledPrompt: {
+          systemSections: [],
+          exampleMessages: [],
+          historyMessages: [],
+        },
+        buildRuntimeRequest: () => runtimeRequest,
+        runtimeRequest,
+      };
+    });
+    mocks.beforeSend.mockImplementation(async (draft: { chatId: string; text: string }) => ({ draft }));
     mocks.finalizeResponseOutput.mockResolvedValue({
       accepted: true,
       repaired: false,
@@ -387,10 +398,19 @@ describe("truncated replies", () => {
       createdAt: "",
       ...payload,
     }));
-    mocks.prepareResponseRequest.mockImplementation(() => ({
-      context: { latestUserMessage: "tell me a story" },
-      runtimeRequest: { model: "m", messages: [], stream: true, max_tokens: 300 },
-    }));
+    mocks.prepareResponseRequest.mockImplementation(() => {
+      const runtimeRequest = { model: "m", messages: [], stream: true, max_tokens: 300 };
+      return {
+        context: { latestUserMessage: "tell me a story" },
+        compiledPrompt: {
+          systemSections: [],
+          exampleMessages: [],
+          historyMessages: [],
+        },
+        buildRuntimeRequest: () => runtimeRequest,
+        runtimeRequest,
+      };
+    });
     mocks.finalizeResponseOutput.mockResolvedValue({
       accepted: true,
       repaired: false,
@@ -506,6 +526,149 @@ describe("truncated replies", () => {
     expect(JSON.parse(mocks.state.messages[0] ? (mocks.state.messages[0] as ChatMessage).content : "null")).toEqual({
       content: "Easy now, and",
       truncated: true,
+    });
+  });
+});
+
+describe("orchestration resilience", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "debug").mockImplementation(() => undefined);
+    mocks.state.chats = [chatSummary({ chatMode: "single", characterId: "a", participantIds: [] })];
+    mocks.state.participants = [];
+    mocks.state.messages = [];
+    mocks.listChatParticipants.mockResolvedValue(["a"]);
+    mocks.listChats.mockResolvedValue([]);
+    mocks.resolveContextEntries.mockResolvedValue([]);
+    mocks.resolveMemorySnippetsBatch.mockResolvedValue([[]]);
+    mocks.appendMessage.mockImplementation(async (payload: Record<string, unknown>) => ({
+      id: `saved-${String(payload.role)}`,
+      createdAt: "",
+      ...payload,
+    }));
+    mocks.prepareResponseRequest.mockImplementation(() => {
+      const runtimeRequest = { model: "m", messages: [], stream: true, max_tokens: 300 };
+      return {
+        context: { latestUserMessage: "hello" },
+        compiledPrompt: {
+          systemSections: [],
+          exampleMessages: [],
+          historyMessages: [],
+        },
+        buildRuntimeRequest: () => runtimeRequest,
+        runtimeRequest,
+      };
+    });
+    mocks.finalizeResponseOutput.mockResolvedValue({
+      accepted: true,
+      repaired: false,
+      retryRequested: false,
+      qualityScore: 1,
+      reasons: [],
+      rawReply: "Hi.",
+      finalReply: "Hi.",
+    });
+    mocks.runtimeFetch.mockResolvedValue({ ok: true, body: {} });
+    streamOf("Hi.");
+    mocks.beforeSend.mockImplementation(async (draft: { chatId: string; text: string }) => ({ draft }));
+  });
+
+  it("recovers cleanly when listChatParticipants rejects on an empty cached roster", async () => {
+    mocks.state.chats = [chatSummary({ chatMode: "single", characterId: undefined, participantIds: [] })];
+    mocks.listChatParticipants.mockRejectedValueOnce(new Error("db busy"));
+    const { result } = renderOrchestration();
+
+    await act(async () => {
+      await result.current.sendMessage("hello");
+    });
+    await flushQueue();
+
+    expect(mocks.setReplyState).toHaveBeenLastCalledWith("chat-1", null);
+    expect(mocks.setNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "error", message: "Chat has no participants." }),
+    );
+  });
+
+  it("preserves the composer draft when appendMessage fails", async () => {
+    mocks.appendMessage.mockRejectedValueOnce(new Error("write failed"));
+    const { result } = renderOrchestration();
+
+    await act(async () => {
+      await result.current.sendMessage("keep my draft");
+    });
+
+    expect(mocks.setComposerInput).not.toHaveBeenCalledWith("");
+    expect(mocks.setNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "error", message: expect.stringContaining("write failed") }),
+    );
+  });
+
+  it("blocks duplicate concurrent sendMessage calls while beforeSend is pending", async () => {
+    let releaseBeforeSend!: () => void;
+    mocks.beforeSend.mockImplementationOnce(
+      (draft: { chatId: string; text: string }) =>
+        new Promise((resolve) => {
+          releaseBeforeSend = () => resolve({ draft });
+        }),
+    );
+    const { result } = renderOrchestration();
+
+    let firstSend!: Promise<void>;
+    await act(async () => {
+      firstSend = result.current.sendMessage("first");
+      await result.current.sendMessage("second");
+    });
+
+    expect(mocks.beforeSend).toHaveBeenCalledTimes(1);
+    releaseBeforeSend();
+    await act(async () => {
+      await firstSend;
+    });
+    await flushQueue();
+  });
+
+  it("cancels queued pre-stream work when stopGeneration is called", async () => {
+    let releaseParticipants!: (ids: string[]) => void;
+    mocks.listChatParticipants.mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          releaseParticipants = resolve;
+        }),
+    );
+    mocks.state.chats = [chatSummary({ chatMode: "group", participantIds: ["a", "b"] })];
+    mocks.state.participants = ["a", "b"];
+    const { result } = renderOrchestration();
+
+    await act(async () => {
+      await result.current.sendMessage("hello");
+    });
+
+    act(() => {
+      result.current.stopGeneration();
+    });
+    releaseParticipants(["a", "b"]);
+    await flushQueue();
+
+    expect(mocks.prepareResponseRequest).not.toHaveBeenCalled();
+    expect(mocks.setReplyState).toHaveBeenLastCalledWith("chat-1", null);
+  });
+
+  it("does not resurrect removed participants from cache during refreshChats", async () => {
+    mocks.state.participants = ["a", "b", "c"];
+    mocks.listChats.mockResolvedValueOnce([
+      chatSummary({ participantIds: ["a", "b"] }),
+    ]);
+    const { result } = renderOrchestration();
+
+    await act(async () => {
+      await result.current.refreshChats();
+    });
+
+    const updater = mocks.setParticipantsByChat.mock.calls[0]?.[0] as (
+      prev: Record<string, string[]>,
+    ) => Record<string, string[]>;
+    expect(updater({ "chat-1": ["a", "b", "c"] })).toEqual({
+      "chat-1": ["a", "b"],
     });
   });
 });

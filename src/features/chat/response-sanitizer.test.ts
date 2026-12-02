@@ -505,4 +505,25 @@ describe("response sanitizer", () => {
       expect(trimTruncatedReply("  \n")).toBe("");
     });
   });
+
+  it("handles replacement dollar sequences and nested placeholder names cleanly", () => {
+    expect(
+      sanitizeAssistantReply("Hello {{user}}, I am {{char}}.", {
+        speakerName: "{user} $& $$ Mara",
+        userName: "$& $$ Sam",
+      }),
+    ).toBe("Hello $& $$ Sam, I am {user} $& $$ Mara.");
+  });
+
+  it("skips trivial article or title first tokens as standalone stop sequences", () => {
+    const stops = buildLlamaStopSequences({
+      speakerName: "Ari",
+      participantNames: ["Ari", "The Librarian", "Dr. Strange"],
+    });
+
+    expect(stops).toContain("\nThe Librarian:");
+    expect(stops).toContain("\nDr. Strange:");
+    expect(stops).not.toContain("\nThe:");
+    expect(stops).not.toContain("\nDr.:");
+  });
 });

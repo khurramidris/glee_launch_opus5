@@ -141,7 +141,7 @@ function detectLocationTarget(message: string, currentScene: string): string | n
 function detectEmotionalTone(message: string): TurnFrameTone {
   const normalized = message.toLowerCase();
   if (
-    /\b(?:naughty|naughtily|naughilty|seductive|sensual|sexy|intimate)\b/i.test(message) ||
+    /\b(?:naughty|naughtily|seductive|sensual|sexy|intimate)\b/i.test(message) ||
     /\b(?:orgy|threesome|sexual|sex|fuck|sleep\s+with|private\s+fun\s+time|get\s+naked|naked|undress)\b/i.test(message) ||
     /\bif\s+you\s+know\s+what\s+i\s+mean\b/i.test(message) ||
     /\b(?:wanna|want(?:ed)?|would\s+like\s+to|like\s+to)\s+eat\s+you\b/i.test(message) ||

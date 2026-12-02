@@ -699,4 +699,52 @@ describe("use-chat-orchestration repair requests", () => {
     expect(message.speakerCharacterId).toBe("lara");
     expect(message.content).toContain("[Glee reply failed]");
   });
+
+  it("fits oversized canonical repair messages within the context window budget", () => {
+    const hugeContent = "Long conversation detail. ".repeat(3_000);
+    const preparedResponse = makePreparedResponse({
+      maxTokens: 512,
+      messages: [
+        { role: "system", content: "Stay in character." },
+        { role: "user", content: hugeContent },
+        { role: "assistant", content: "Short reply." },
+        { role: "user", content: "What happened next?" },
+      ],
+    });
+
+    const request = __test__.buildCanonicalRepairRequestBody({
+      preparedResponse,
+      repairInstruction: "Rewrite cleanly.",
+      invalidDraft: "Draft",
+    });
+
+    expect(request.max_tokens).toBe(512);
+    expect(request.messages.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(request.messages).length).toBeLessThan(hugeContent.length);
+  });
+
+  it("does not retry NonRetryableRuntimeError (4xx) in appendAssistantReplyWithFallback", async () => {
+    const appendMessage = vi.fn(async (payload) => ({
+      id: "assistant-1",
+      createdAt: "2000-05-01T00:00:00.000Z",
+      ...payload,
+    }));
+    const generateReplyText = vi
+      .fn()
+      .mockRejectedValue(new __test__.NonRetryableRuntimeError(400, "inference failed (400): bad prompt"));
+
+    const message = await __test__.appendAssistantReplyWithFallback({
+      context: {
+        chatId: "chat-1",
+        mode: "single",
+        speaker: { id: "pooja", name: "Pooja" },
+      } as any,
+      generateReplyText,
+      appendMessageFn: appendMessage,
+    });
+
+    expect(generateReplyText).toHaveBeenCalledTimes(1);
+    expect(appendMessage).toHaveBeenCalledTimes(1);
+    expect(message.content).toContain("[Glee reply failed]");
+  });
 });

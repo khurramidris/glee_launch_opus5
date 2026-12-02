@@ -84,4 +84,65 @@ describe("parseLlamaSseStream", () => {
       ),
     ).rejects.toThrow("did not begin responding in time");
   });
+
+  it("reassembles multi-line data fields and \\r\\r event framing", async () => {
+    const stream = streamFromFragments([
+      'data: {"choices":[{"delta":\r' +
+        'data: {"content":"Line 1\\n"}}]}\r\r' +
+        'data: {"choices":[{"delta":{"content":"Line 2"}}]}\n\n' +
+        "data: [DONE]\n\n",
+    ]);
+
+    const deltas = await collect(parseLlamaSseStream(stream));
+    expect(deltas.map((delta) => delta.content).join("")).toBe("Line 1\nLine 2");
+  });
+
+  it("salvages completed content when EOF has a truncated trailing JSON fragment", async () => {
+    const stream = streamFromFragments([
+      'data: {"choices":[{"delta":{"content":"Partial output"}}]}\n\n',
+      'data: {"choices":[{"delta":{"cont',
+    ]);
+
+    const deltas = await collect(parseLlamaSseStream(stream));
+    expect(deltas.map((delta) => delta.content).join("")).toBe("Partial output");
+  });
+
+  it("throws when EOF has only a truncated trailing JSON fragment and no prior content", async () => {
+    const stream = streamFromFragments([
+      'data: {"choices":[{"delta":{"cont',
+    ]);
+
+    await expect(collect(parseLlamaSseStream(stream))).rejects.toThrow(
+      "malformed streaming response",
+    );
+  });
+
+  it("does not hang if reader.cancel never settles on stream timeout", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      cancel() {
+        return new Promise<void>(() => {
+          // Intentionally never settles.
+        });
+      },
+    });
+
+    await expect(
+      collect(
+        parseLlamaSseStream(stream, {
+          firstTokenTimeoutMs: 15,
+          inactivityTimeoutMs: 15,
+          totalTimeoutMs: 30,
+        }),
+      ),
+    ).rejects.toThrow(/exceeded the total time limit|did not begin responding in time/);
+  }, 5_000);
+
+  it("rejects oversized SSE event buffers exceeding the safety cap", async () => {
+    const oversized = `data: ${"a".repeat(2 * 1024 * 1024 + 64)}`;
+    const stream = streamFromFragments([oversized]);
+
+    await expect(collect(parseLlamaSseStream(stream))).rejects.toThrow(
+      "oversized streaming event",
+    );
+  });
 });

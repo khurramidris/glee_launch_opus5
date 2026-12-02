@@ -1948,4 +1948,29 @@ describe("evaluateCharacterReply", () => {
       }
     });
   });
+
+  describe("template placeholder detection", () => {
+    it("allows expressive lowercase stage tags while still flagging template placeholder leaks", () => {
+      const clean = evaluateCharacterReply({
+        reply: "<sigh> Fine, come inside before it starts pouring again.",
+        speakerName: "Luna",
+        latestUserMessage: "Are you letting me in?",
+      });
+      const upperLeak = evaluateCharacterReply({
+        reply: "Nice to meet you, <CHARACTER_NAME>!",
+        speakerName: "Luna",
+      });
+      const lowerLeak = evaluateCharacterReply({
+        reply: "Nice to meet you, <user>!",
+        speakerName: "Luna",
+      });
+
+      expect(clean.reasons).not.toContain("placeholder_leak");
+      expect(clean.fatal).toBe(false);
+      expect(upperLeak.reasons).toContain("placeholder_leak");
+      expect(upperLeak.fatal).toBe(true);
+      expect(lowerLeak.reasons).toContain("placeholder_leak");
+      expect(lowerLeak.fatal).toBe(true);
+    });
+  });
 });

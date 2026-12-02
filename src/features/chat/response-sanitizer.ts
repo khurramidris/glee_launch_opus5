@@ -18,6 +18,27 @@ function replacementName(value: string | undefined, fallback: string): string {
   return trimmed || fallback;
 }
 
+const TEMPLATE_USER_TOKEN_PATTERN = [
+  "\\{\\{\\s*(?:user|name)\\s*\\}\\}",
+  "\\{\\s*(?:user|user[_ -]?name|your[_ -]?name|name)\\s*\\}",
+  "<\\s*(?:user|name)\\s*>",
+  "%\\s*(?:user|name)\\s*%",
+  "\\[\\s*(?:user|name)\\s*\\]",
+].join("|");
+
+const TEMPLATE_SPEAKER_TOKEN_PATTERN = [
+  "\\{\\{\\s*(?:char|character|speaker|assistant|bot|persona)\\s*\\}\\}",
+  "\\{\\s*(?:char|char[_ -]?name|character|character[_ -]?name|speaker|speaker[_ -]?name|assistant|assistant[_ -]?name|bot|bot[_ -]?name|persona)\\s*\\}",
+  "<\\s*(?:char|character|speaker|assistant|bot|persona)\\s*>",
+  "%\\s*(?:char|character|speaker|assistant|bot|persona)\\s*%",
+  "\\[\\s*(?:char|character|speaker|assistant|bot|persona)\\s*\\]",
+].join("|");
+
+const TEMPLATE_PLACEHOLDER_PATTERN = new RegExp(
+  `(${TEMPLATE_USER_TOKEN_PATTERN})|(?:${TEMPLATE_SPEAKER_TOKEN_PATTERN})`,
+  "gi",
+);
+
 function normalizeTemplatePlaceholders(
   text: string,
   options?: AssistantSanitizeOptions,
@@ -25,17 +46,10 @@ function normalizeTemplatePlaceholders(
   const userName = replacementName(options?.userName, "you");
   const speakerName = replacementName(options?.speakerName, "the character");
 
-  return text
-    .replace(/\{\{\s*(?:user|name)\s*\}\}/gi, userName)
-    .replace(/\{\{\s*(?:char|character|speaker|assistant|bot|persona)\s*\}\}/gi, speakerName)
-    .replace(/\{\s*(?:user|user[_ -]?name|your[_ -]?name|name)\s*\}/gi, userName)
-    .replace(/\{\s*(?:char|char[_ -]?name|character|character[_ -]?name|speaker|speaker[_ -]?name|assistant|assistant[_ -]?name|bot|bot[_ -]?name|persona)\s*\}/gi, speakerName)
-    .replace(/<\s*(?:user|name)\s*>/gi, userName)
-    .replace(/<\s*(?:char|character|speaker|assistant|bot|persona)\s*>/gi, speakerName)
-    .replace(/%\s*(?:user|name)\s*%/gi, userName)
-    .replace(/%\s*(?:char|character|speaker|assistant|bot|persona)\s*%/gi, speakerName)
-    .replace(/\[\s*(?:user|name)\s*\]/gi, userName)
-    .replace(/\[\s*(?:char|character|speaker|assistant|bot|persona)\s*\]/gi, speakerName);
+  return text.replace(
+    TEMPLATE_PLACEHOLDER_PATTERN,
+    (_match, userMatch: string | undefined) => (userMatch ? userName : speakerName),
+  );
 }
 
 function normalizeSpeakerToken(token: string): string {
@@ -1123,7 +1137,6 @@ export function sanitizeAssistantReply(
   next = sanitizeTranscriptWithRoles(next, options);
   next = stripInternalScaffoldLines(next);
   next = stripPromptEchoLines(next);
-  next = normalizeTemplatePlaceholders(next, options);
   next = filterUnsafeAssistantFragments(next, options?.speakerName);
   next = normalizeExplicitSegmentMarkers(next, options?.speakerName);
   next = normalizeSafeQuotedAttributions(next, options?.speakerName);
@@ -1157,6 +1170,61 @@ export interface LlamaStopSequenceOptions extends AssistantSanitizeOptions {
   participantNames?: string[];
 }
 
+const TRIVIAL_FIRST_TOKEN_STOP_WORDS = new Set([
+  "the",
+  "a",
+  "an",
+  "i",
+  "you",
+  "he",
+  "she",
+  "they",
+  "we",
+  "it",
+  "my",
+  "our",
+  "your",
+  "his",
+  "her",
+  "dr",
+  "dr.",
+  "mr",
+  "mr.",
+  "mrs",
+  "mrs.",
+  "ms",
+  "ms.",
+  "sir",
+  "lady",
+  "lord",
+  "king",
+  "queen",
+  "prince",
+  "princess",
+  "captain",
+  "prof",
+  "professor",
+  "agent",
+  "detective",
+  "doctor",
+  "master",
+  "miss",
+  "note",
+  "system",
+  "scene",
+  "chapter",
+  "part",
+  "act",
+  "old",
+  "new",
+  "little",
+  "big",
+  "dark",
+  "red",
+  "black",
+  "white",
+]);
+
 // Full names plus a first name that no other participant shares, which is how
 // the model usually labels a line.
 function buildOtherParticipantStopNames(options?: LlamaStopSequenceOptions): string[] {
@@ -1181,11 +1249,13 @@ function buildOtherParticipantStopNames(options?: LlamaStopSequenceOptions): str
     }
     names.push(name);
     const firstToken = name.split(/\s+/)[0] ?? "";
+    const firstTokenLower = firstToken.toLowerCase();
     if (
       firstToken !== name &&
       firstToken.length >= 3 &&
-      firstTokenCounts.get(firstToken.toLowerCase()) === 1 &&
-      firstToken.toLowerCase() !== speakerFirstToken
+      !TRIVIAL_FIRST_TOKEN_STOP_WORDS.has(firstTokenLower) &&
+      firstTokenCounts.get(firstTokenLower) === 1 &&
+      firstTokenLower !== speakerFirstToken
     ) {
       names.push(firstToken);
     }

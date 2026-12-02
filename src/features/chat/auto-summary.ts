@@ -4,6 +4,7 @@ import { chatStore } from "../../stores/chat-store";
 import { FALLBACK_RUNTIME_STATE, modelStore } from "../../stores/model-store";
 import type { ChatMemory, ChatMessage, LlamaChatCompletionResponse } from "../../types";
 import { resolveChatCompletionsUrl } from "../app/app-domain";
+import { fitChatMessagesToContextWindow } from "./runtime-adapters/token-budget";
 
 /** Older, not yet summarised messages needed before a summary call is worth its CPU time. */
 export const AUTO_SUMMARY_MIN_PENDING_MESSAGES = 12;
@@ -194,6 +195,9 @@ async function requestSummary(
   } else {
     signal?.addEventListener("abort", abortFromUpstream, { once: true });
   }
+  const fitted = fitChatMessagesToContextWindow(messages, {
+    maxOutputTokens: MAX_OUTPUT_TOKENS,
+  });
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const response = await runtimeFetch(endpoint, {
@@ -201,12 +205,12 @@ async function requestSummary(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model,
-        messages,
+        messages: fitted.messages,
         stream: false,
         cache_prompt: true,
         chat_template_kwargs: { enable_thinking: false },
         temperature: TEMPERATURE,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        max_tokens: fitted.maxOutputTokens,
       }),
       signal: controller.signal,
     });

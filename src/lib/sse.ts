@@ -8,6 +8,8 @@ const DONE_SENTINEL = "[DONE]";
 const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 45_000;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 30_000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 240_000;
+const CANCEL_TIMEOUT_MS = 1_000;
+const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
 
 export interface LlamaSseStreamOptions {
   signal?: AbortSignal;
@@ -47,51 +49,116 @@ function tokenUsage(chunk: LlamaChatCompletionChunk): LlamaTokenUsage | undefine
     : undefined;
 }
 
-function decodeEvent(raw: string): DecodedEvent {
-  const payloads = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).trim())
-    .filter(Boolean);
+function parseChunkPayload(payload: string): { delta?: ChatCompletionDelta; done: boolean } {
+  if (payload === DONE_SENTINEL) {
+    return { done: true };
+  }
 
-  const deltas: ChatCompletionDelta[] = [];
-  let done = false;
-  for (const payload of payloads) {
-    if (payload === DONE_SENTINEL) {
-      done = true;
-      continue;
-    }
+  let chunk: LlamaChatCompletionChunk;
+  try {
+    chunk = JSON.parse(payload) as LlamaChatCompletionChunk;
+  } catch {
+    throw new Error("The local model returned a malformed streaming response.");
+  }
 
-    let chunk: LlamaChatCompletionChunk;
-    try {
-      chunk = JSON.parse(payload) as LlamaChatCompletionChunk;
-    } catch {
-      throw new Error("The local model returned a malformed streaming response.");
-    }
+  if (chunk.error?.message) {
+    throw new Error(chunk.error.message);
+  }
 
-    if (chunk.error?.message) {
-      throw new Error(chunk.error.message);
-    }
-
-    const choice = chunk.choices?.[0];
-    const content = choice?.delta?.content;
-    const finishReason = choice?.finish_reason;
-    const usage = tokenUsage(chunk);
-    if (
-      (typeof content === "string" && content.length > 0) ||
-      finishReason !== undefined ||
-      usage
-    ) {
-      deltas.push({
+  const choice = chunk.choices?.[0];
+  const content = choice?.delta?.content;
+  const finishReason = choice?.finish_reason;
+  const usage = tokenUsage(chunk);
+  if (
+    (typeof content === "string" && content.length > 0) ||
+    finishReason !== undefined ||
+    usage
+  ) {
+    return {
+      done: false,
+      delta: {
         content: typeof content === "string" ? content : "",
         ...(finishReason === undefined ? {} : { finishReason }),
         ...(usage ? { usage } : {}),
-      });
+      },
+    };
+  }
+
+  return { done: false };
+}
+
+function decodeEvent(raw: string): DecodedEvent {
+  const dataLines: string[] = [];
+  for (const line of raw.split(/\r\n|\n|\r/)) {
+    const match = /^data:(.*)$/.exec(line.trimStart());
+    if (!match) {
+      continue;
+    }
+    const stripped = match[1].startsWith(" ") ? match[1].slice(1) : match[1];
+    const value = stripped.trim();
+    if (value) {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return { deltas: [], done: false };
+  }
+
+  const deltas: ChatCompletionDelta[] = [];
+  let done = false;
+
+  // Per SSE spec, multiple `data:` lines in one block join with `\n`.
+  // If combined JSON fails to parse, fall back to line-by-line decoding so
+  // multi-chunk blocks remain compatible.
+  if (dataLines.length > 1 && !dataLines.some((line) => line === DONE_SENTINEL)) {
+    try {
+      const parsed = parseChunkPayload(dataLines.join("\n"));
+      if (parsed.delta) {
+        deltas.push(parsed.delta);
+      }
+      return { deltas, done: parsed.done };
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        error.message !== "The local model returned a malformed streaming response."
+      ) {
+        throw error;
+      }
+    }
+  }
+
+  for (const payload of dataLines) {
+    const parsed = parseChunkPayload(payload);
+    if (parsed.done) {
+      done = true;
+      continue;
+    }
+    if (parsed.delta) {
+      deltas.push(parsed.delta);
     }
   }
 
   return { deltas, done };
+}
+
+async function cancelReaderWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = CANCEL_TIMEOUT_MS,
+): Promise<void> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      reader.cancel().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timeoutId = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
 }
 
 function abortError(): DOMException {
@@ -220,7 +287,10 @@ export async function* parseLlamaSseStream(
 
       lastActivityAt = Date.now();
       buffer += decoder.decode(value, { stream: true });
-      const events = buffer.split(/\r?\n\r?\n/);
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw new Error("The local model returned an oversized streaming event.");
+      }
+      const events = buffer.split(/(?:\r\n|\n|\r){2}/);
       buffer = events.pop() ?? "";
 
       for (const event of events) {
@@ -240,21 +310,24 @@ export async function* parseLlamaSseStream(
 
     buffer += decoder.decode();
     if (buffer.trim()) {
-      const decoded = decodeEvent(buffer);
-      for (const delta of decoded.deltas) {
-        if (delta.content) {
-          receivedContent = true;
+      try {
+        const decoded = decodeEvent(buffer);
+        for (const delta of decoded.deltas) {
+          if (delta.content) {
+            receivedContent = true;
+          }
+          yield delta;
         }
-        yield delta;
+      } catch (error) {
+        // If content was already streamed, drop an incomplete trailing fragment at EOF.
+        if (!receivedContent) {
+          throw error;
+        }
       }
     }
   } finally {
     if (!completedNaturally) {
-      try {
-        await reader.cancel();
-      } catch {
-        // The stream may already be aborted by the upstream request signal.
-      }
+      await cancelReaderWithTimeout(reader);
     }
     reader.releaseLock();
   }

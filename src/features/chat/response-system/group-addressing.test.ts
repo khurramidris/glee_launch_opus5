@@ -51,6 +51,17 @@ describe("detectAddressedParticipants", () => {
     ]);
     expect(detectAddressedParticipants("hello everyone", ["Ivan", "Zoë"])).toEqual([]);
   });
+
+  it("does not treat trivial articles or honorific prefixes as standalone aliases", () => {
+    const names = ["The Librarian", "Captain Hook", "Ivan"];
+    expect(detectAddressedParticipants("Can you pass the book?", names)).toEqual([]);
+    expect(detectAddressedParticipants("The Librarian, can you help?", names)).toEqual([
+      "The Librarian",
+    ]);
+    expect(detectAddressedParticipants("Captain Hook, what do you think?", names)).toEqual([
+      "Captain Hook",
+    ]);
+  });
 });
 
 describe("selectGroupResponderIds", () => {

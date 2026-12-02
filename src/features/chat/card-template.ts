@@ -13,15 +13,17 @@ export function renderCardTemplate(
 
   const characterName = names.characterName.trim() || "the character";
   const userName = names.userName?.trim() || "you";
+  const charTokens =
+    "\\{\\{\\s*(?:char|bot|character)\\s*\\}\\}|<\\s*(?:char|bot|character)\\s*>|%char%";
+  const userTokens =
+    "\\{\\{\\s*(?:user|persona|human)\\s*\\}\\}|<\\s*(?:user|persona|human)\\s*>|%user%";
+  const templatePattern = new RegExp(`(${charTokens})|(?:${userTokens})`, "gi");
   return value
     .replace(/\r\n/g, "\n")
     .replace(/<START>/gi, "")
-    .replace(/\{\{\s*(char|bot|character)\s*\}\}/gi, characterName)
-    .replace(/<\s*(char|bot|character)\s*>/gi, characterName)
-    .replace(/\{\{\s*(user|persona|human)\s*\}\}/gi, userName)
-    .replace(/<\s*(user|persona|human)\s*>/gi, userName)
-    .replace(/%char%/gi, characterName)
-    .replace(/%user%/gi, userName)
+    .replace(templatePattern, (_match, charMatch: string | undefined) =>
+      charMatch ? characterName : userName,
+    )
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }

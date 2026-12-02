@@ -100,6 +100,7 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   estimateChatMessagesTokens,
+  fitChatMessagesToContextWindow,
 } from "./runtime-adapters/token-budget";
 
 const FALLBACK_RUNTIME_ENDPOINT = "http://127.0.0.1:8080";
@@ -419,13 +420,28 @@ function buildCanonicalRepairRequestBody(input: {
     content: repairLines.join("\n"),
   });
 
+  const fitted = fitChatMessagesToContextWindow(repairMessages, {
+    maxOutputTokens: baseRequest.max_tokens,
+  });
+
   return {
     ...baseRequest,
     stream: false,
+    max_tokens: fitted.maxOutputTokens,
     // Same budget as the original request: a smaller cap would cut a rewrite
     // short that the original reply had room to finish.
-    messages: repairMessages,
+    messages: fitted.messages,
   };
+}
+
+class NonRetryableRuntimeError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "NonRetryableRuntimeError";
+    this.status = status;
+  }
 }
 
 function lastAssistantSpeakerId(history: ChatMessage[]): string | undefined {
@@ -460,6 +476,7 @@ export const __test__ = {
   selectGroupResponderIds,
   isHistoryEpochConflictError,
   removeQueuedReplyTasksForChat,
+  NonRetryableRuntimeError,
 };
 
 function isHistoryEpochConflictError(error: unknown): boolean {
@@ -495,6 +512,9 @@ async function appendAssistantReplyWithFallback(input: {
     } catch (error) {
       if (isGenerationCancelledError(error)) {
         throw error;
+      }
+      if (error instanceof NonRetryableRuntimeError) {
+        break;
       }
     }
   }
@@ -690,18 +710,33 @@ export function useChatOrchestration(
   } = usePresetStore();
 
   const generationAbortByChatRef = useRef<Record<string, AbortController | null>>({});
+  const chatCancelTokenRef = useRef<Record<string, number>>({});
+  const sendingChatIdsRef = useRef<Set<string>>(new Set());
+  const backgroundWorkAbortRef = useRef<AbortController | null>(null);
   const replyQueueRef = useRef<ReplyTask[]>([]);
   const processingQueueRef = useRef(false);
 
+  const getChatCancelToken = useCallback(
+    (chatId: string) => chatCancelTokenRef.current[chatId] ?? 0,
+    [],
+  );
+
+  const abortBackgroundWork = useCallback(() => {
+    backgroundWorkAbortRef.current?.abort();
+    backgroundWorkAbortRef.current = null;
+  }, []);
+
   const cancelChatWork = useCallback(
     (chatId: string) => {
+      chatCancelTokenRef.current[chatId] = (chatCancelTokenRef.current[chatId] ?? 0) + 1;
+      abortBackgroundWork();
       replyQueueRef.current = removeQueuedReplyTasksForChat(replyQueueRef.current, chatId);
       generationAbortByChatRef.current[chatId]?.abort();
       delete generationAbortByChatRef.current[chatId];
       setStreaming(chatId, null);
       setReplyState(chatId, null);
     },
-    [setReplyState, setStreaming],
+    [abortBackgroundWork, setReplyState, setStreaming],
   );
 
   const charMap = useMemo(
@@ -753,6 +788,8 @@ export function useChatOrchestration(
         controller?.abort();
       }
       generationAbortByChatRef.current = {};
+      backgroundWorkAbortRef.current?.abort();
+      backgroundWorkAbortRef.current = null;
     };
   }, []);
 
@@ -767,11 +804,7 @@ export function useChatOrchestration(
           if (authoritative.length === 0) {
             continue;
           }
-          const cached = prev[chat.id] ?? [];
-          next[chat.id] =
-            cached.length > authoritative.length
-              ? dedupeIds([...authoritative, ...cached])
-              : authoritative;
+          next[chat.id] = authoritative;
         }
         return next;
       });
@@ -1035,10 +1068,22 @@ export function useChatOrchestration(
             controller.signal,
           );
           if (!streamResponse.ok) {
-            const text = await streamResponse.text();
-            throw new Error(
-              `inference failed (${streamResponse.status}): ${text.slice(0, 200)}`,
-            );
+            let textTimeoutId: ReturnType<typeof setTimeout> | undefined;
+            const text = await Promise.race([
+              streamResponse.text().catch(() => ""),
+              new Promise<string>((resolve) => {
+                textTimeoutId = setTimeout(() => resolve(""), 2_000);
+              }),
+            ]).finally(() => {
+              if (textTimeoutId !== undefined) {
+                clearTimeout(textTimeoutId);
+              }
+            });
+            const errorMessage = `inference failed (${streamResponse.status}): ${text.slice(0, 200)}`;
+            if (streamResponse.status >= 400 && streamResponse.status < 500) {
+              throw new NonRetryableRuntimeError(streamResponse.status, errorMessage);
+            }
+            throw new Error(errorMessage);
           }
           if (!streamResponse.body) {
             throw new Error("Inference stream unavailable");
@@ -1070,8 +1115,11 @@ export function useChatOrchestration(
           updateStreamingPreview(true);
         } catch (streamError) {
           recordStreamTiming();
-          if (isGenerationCancelledError(streamError)) {
+          if (controller.signal.aborted || isGenerationCancelledError(streamError)) {
             throw new Error(GENERATION_CANCELLED_MESSAGE);
+          }
+          if (streamError instanceof NonRetryableRuntimeError) {
+            throw streamError;
           }
           const fallbackStartedAt = Date.now();
           try {
@@ -1091,6 +1139,9 @@ export function useChatOrchestration(
               "runtime_fallback",
               Date.now() - fallbackStartedAt,
             );
+            if (controller.signal.aborted || isGenerationCancelledError(fallbackError)) {
+              throw new Error(GENERATION_CANCELLED_MESSAGE);
+            }
             throw new Error(
               `Failed to reach runtime endpoint ${endpoint}: ${normalizeError(
                 fallbackError,
@@ -1166,7 +1217,9 @@ export function useChatOrchestration(
         }
         throw error;
       } finally {
-        delete generationAbortByChatRef.current[chatId];
+        if (generationAbortByChatRef.current[chatId] === controller) {
+          delete generationAbortByChatRef.current[chatId];
+        }
         if (!flushAfterAppend) {
           diagnostics.flush();
         }
@@ -1199,6 +1252,8 @@ export function useChatOrchestration(
         if (!task) {
           continue;
         }
+        const cancelToken = getChatCancelToken(task.chatId);
+        const isTaskCancelled = () => getChatCancelToken(task.chatId) !== cancelToken;
 
         const {
           chats: queuedChats,
@@ -1295,6 +1350,9 @@ export function useChatOrchestration(
         if (queuedGroupMode) {
           try {
             const authoritative = dedupeIds(await listChatParticipants(task.chatId));
+            if (isTaskCancelled()) {
+              continue;
+            }
             if (authoritative.length > 0) {
               responders = authoritative;
               storeSetParticipantsByChat((prev) => ({
@@ -1306,13 +1364,23 @@ export function useChatOrchestration(
             // Keep the cached roster if backend participant hydration fails.
           }
         } else if (responders.length === 0) {
-          responders = dedupeIds(await listChatParticipants(task.chatId));
-          if (responders.length > 0) {
-            storeSetParticipantsByChat((prev) => ({
-              ...prev,
-              [task.chatId]: responders,
-            }));
+          try {
+            responders = dedupeIds(await listChatParticipants(task.chatId));
+            if (isTaskCancelled()) {
+              continue;
+            }
+            if (responders.length > 0) {
+              storeSetParticipantsByChat((prev) => ({
+                ...prev,
+                [task.chatId]: responders,
+              }));
+            }
+          } catch {
+            responders = [];
           }
+        }
+        if (isTaskCancelled()) {
+          continue;
         }
         if (responders.length === 0 && queuedChat.characterId) {
           responders = [queuedChat.characterId];
@@ -1337,6 +1405,9 @@ export function useChatOrchestration(
           });
         } catch {
           contextHits = [];
+        }
+        if (isTaskCancelled()) {
+          continue;
         }
         if (chatStore.getState().activeChatId === task.chatId) {
           setActiveContextHits(contextHits);
@@ -1395,6 +1466,9 @@ export function useChatOrchestration(
         } catch {
           turnOrder.forEach((speakerId) => memoryHitsBySpeaker.set(speakerId, []));
         }
+        if (isTaskCancelled()) {
+          continue;
+        }
         if (chatStore.getState().activeChatId === task.chatId) {
           setActiveMemoryHits(memoryHitsBySpeaker.get(turnOrder[0] ?? "") ?? []);
         }
@@ -1404,9 +1478,15 @@ export function useChatOrchestration(
         const groupTurnMode = isGroupChatMode(queuedChat, responders);
         let nextHistory = baseTurnHistory;
         try {
+          if (isTaskCancelled()) {
+            throw new Error(GENERATION_CANCELLED_MESSAGE);
+          }
           setReplyState(task.chatId, "streaming");
           const failedSpeakers: string[] = [];
           for (const [turnIndex, speakerId] of turnOrder.entries()) {
+            if (isTaskCancelled()) {
+              throw new Error(GENERATION_CANCELLED_MESSAGE);
+            }
             const speaker = queuedCharMap.get(speakerId);
             const memoryHits = memoryHitsBySpeaker.get(speakerId) ?? [];
             const historyForSpeaker = historyForQueuedSpeakerTurn({
@@ -1449,7 +1529,11 @@ export function useChatOrchestration(
                 [task.chatId]: nextHistory,
               }));
             } catch (error) {
-              if (isGenerationCancelledError(error) || isHistoryEpochConflictError(error)) {
+              if (
+                isTaskCancelled() ||
+                isGenerationCancelledError(error) ||
+                isHistoryEpochConflictError(error)
+              ) {
                 throw error;
               }
               failedSpeakers.push(
@@ -1458,6 +1542,9 @@ export function useChatOrchestration(
                   : normalizeError(error),
               );
             }
+          }
+          if (isTaskCancelled()) {
+            throw new Error(GENERATION_CANCELLED_MESSAGE);
           }
           if (failedSpeakers.length > 0) {
             setNotice({
@@ -1476,7 +1563,11 @@ export function useChatOrchestration(
           await refreshChats();
           summaryDue = true;
         } catch (error) {
-          if (isGenerationCancelledError(error) || isHistoryEpochConflictError(error)) {
+          if (
+            isTaskCancelled() ||
+            isGenerationCancelledError(error) ||
+            isHistoryEpochConflictError(error)
+          ) {
             setNotice({ kind: "info", message: "Generation stopped." });
             if (nextHistory.length > 0) {
               try {
@@ -1489,35 +1580,51 @@ export function useChatOrchestration(
                 // Ignore memory update failures after cancellation.
               }
             }
+            if (nextHistory.length > baseTurnHistory.length) {
+              await refreshChats().catch(() => undefined);
+            }
           } else {
             setNotice({ kind: "error", message: normalizeError(error) });
           }
         } finally {
-          setStreaming(task.chatId, null);
-          setReplyState(task.chatId, null);
+          if (!isTaskCancelled()) {
+            setStreaming(task.chatId, null);
+            setReplyState(task.chatId, null);
+          }
         }
-        if (summaryDue) {
+        if (summaryDue && !isTaskCancelled()) {
           // Keeps long chats' summaries current in the background; it skips itself
-          // when another reply is already waiting.
+          // when another reply or active send preempts the single-slot runtime.
+          abortBackgroundWork();
+          const bgController = new AbortController();
+          backgroundWorkAbortRef.current = bgController;
           const backgroundOptions = {
             chatId: task.chatId,
             participantDirectory,
             userName: effectiveUserProfile(task.chatId)?.name ?? queuedUserProfile?.name,
+            signal: bgController.signal,
             isBusy: () =>
+              bgController.signal.aborted ||
               replyQueueRef.current.length > 0 ||
-              Boolean(chatStore.getState().replyStateByChat?.[task.chatId]),
+              sendingChatIdsRef.current.size > 0 ||
+              Object.values(chatStore.getState().replyStateByChat ?? {}).some(Boolean),
           };
           // Long-term memory runs after the summary so the two never compete for the model.
-          void Promise.resolve(maybeUpdateAutoSummary(backgroundOptions)).then(() =>
-            maybeExtractMemories(backgroundOptions),
-          );
+          void Promise.resolve(maybeUpdateAutoSummary(backgroundOptions)).then(() => {
+            if (!bgController.signal.aborted) {
+              return maybeExtractMemories(backgroundOptions);
+            }
+            return undefined;
+          });
         }
       }
     } finally {
       processingQueueRef.current = false;
     }
   }, [
+    abortBackgroundWork,
     generateAssistantReply,
+    getChatCancelToken,
     persistMemory,
     refreshChats,
     setActiveContextHits,
@@ -1711,8 +1818,9 @@ export function useChatOrchestration(
       if (!activeChat) {
         return;
       }
+      const composerSnapshot = composerInput;
       const draftText = (
-        typeof textOrEvent === "string" ? textOrEvent : composerInput
+        typeof textOrEvent === "string" ? textOrEvent : composerSnapshot
       ).trim();
       if (!draftText) {
         return;
@@ -1724,49 +1832,67 @@ export function useChatOrchestration(
         setNotice({ kind: "error", message: AI_NOT_RUNNING_MESSAGE });
         return;
       }
-      if (replyStateByChat[activeChat.id]) {
-        return;
-      }
-
-      // Extensions may rewrite the message or stop it from being sent.
-      const outcome = await extensionRegistry.beforeSend({
-        chatId: activeChat.id,
-        text: draftText,
-      });
-      if (outcome.cancelled) {
-        setNotice({
-          kind: "info",
-          message: outcome.cancelled.reason ?? "The message was not sent.",
-        });
-        return;
-      }
-      const text = outcome.draft.text.trim() || draftText;
-
-      if (typeof textOrEvent !== "string" || draftText === composerInput.trim()) {
-        setComposerInput("");
-        if (composerRef.current) {
-          composerRef.current.style.height = "42px";
-        }
-      }
-
       const chatId = activeChat.id;
-      const baseHistory = messagesByChat[chatId] ?? [];
+      const expectedHistoryEpoch = activeChat.historyEpoch;
+      if (
+        sendingChatIdsRef.current.has(chatId) ||
+        replyStateByChat[chatId] ||
+        chatStore.getState().replyStateByChat?.[chatId]
+      ) {
+        return;
+      }
+
+      sendingChatIdsRef.current.add(chatId);
+      abortBackgroundWork();
       try {
+        // Extensions may rewrite the message or stop it from being sent.
+        const outcome = await extensionRegistry.beforeSend({
+          chatId,
+          text: draftText,
+        });
+        if (outcome.cancelled) {
+          setNotice({
+            kind: "info",
+            message: outcome.cancelled.reason ?? "The message was not sent.",
+          });
+          return;
+        }
+        const latestChat = chatStore.getState().chats.find((chat) => chat.id === chatId);
+        if (!latestChat || latestChat.historyEpoch !== expectedHistoryEpoch) {
+          return;
+        }
+        const text = outcome.draft.text.trim() || draftText;
         const userMessage = await appendMessage({
           chatId,
           role: "user",
           content: text,
-          expectedHistoryEpoch: activeChat.historyEpoch,
+          expectedHistoryEpoch,
         });
-        const nextHistory = [...baseHistory, userMessage];
-        setMessagesByChat((prev) => ({ ...prev, [chatId]: nextHistory }));
+        const liveComposerInput =
+          typeof chatStore.getState().composerInput === "string"
+            ? chatStore.getState().composerInput
+            : composerSnapshot;
+        if (typeof textOrEvent !== "string" || draftText === liveComposerInput.trim()) {
+          setComposerInput("");
+          if (composerRef.current) {
+            composerRef.current.style.height = "42px";
+          }
+        }
+        let nextHistory: ChatMessage[] = [];
+        setMessagesByChat((prev) => {
+          nextHistory = [...(prev[chatId] ?? []), userMessage];
+          return { ...prev, [chatId]: nextHistory };
+        });
+        if (nextHistory.length === 0) {
+          nextHistory = [...(chatStore.getState().messagesByChat[chatId] ?? []), userMessage];
+        }
         setReplyState(chatId, "queued");
         replyQueueRef.current = [
           ...replyQueueRef.current,
           {
             chatId,
             text,
-            historyEpoch: activeChat.historyEpoch,
+            historyEpoch: expectedHistoryEpoch,
             ...(responderIds ? { responderIds } : {}),
           },
         ];
@@ -1775,7 +1901,7 @@ export function useChatOrchestration(
           await persistMemory(
             chatId,
             filterGenerationFailureMessages(nextHistory),
-            activeChat.historyEpoch,
+            expectedHistoryEpoch,
           );
         } catch (error) {
           if (isHistoryEpochConflictError(error)) {
@@ -1788,13 +1914,15 @@ export function useChatOrchestration(
         }
       } catch (error) {
         setNotice({ kind: "error", message: normalizeError(error) });
+      } finally {
+        sendingChatIdsRef.current.delete(chatId);
       }
     },
     [
+      abortBackgroundWork,
       activeChat,
       composerInput,
       composerRef,
-      messagesByChat,
       persistMemory,
       processReplyQueue,
       replyStateByChat,
@@ -1817,7 +1945,11 @@ export function useChatOrchestration(
         setNotice({ kind: "error", message: AI_NOT_RUNNING_MESSAGE });
         return;
       }
-      if (replyStateByChat[activeChat.id]) {
+      if (
+        sendingChatIdsRef.current.has(activeChat.id) ||
+        replyStateByChat[activeChat.id] ||
+        chatStore.getState().replyStateByChat?.[activeChat.id]
+      ) {
         return;
       }
       const chatId = activeChat.id;
@@ -1829,6 +1961,7 @@ export function useChatOrchestration(
         setNotice({ kind: "info", message: "Send a message first." });
         return;
       }
+      abortBackgroundWork();
       setReplyState(chatId, "queued");
       replyQueueRef.current = [
         ...replyQueueRef.current,
@@ -1842,6 +1975,7 @@ export function useChatOrchestration(
       void processReplyQueue();
     },
     [
+      abortBackgroundWork,
       activeChat,
       messagesByChat,
       processReplyQueue,
@@ -1882,10 +2016,15 @@ export function useChatOrchestration(
         // Rewriting what the user said invalidates the replies after it; touching
         // up a character's reply leaves the rest of the conversation alone.
         const hasDependentTurns = message.role === "user" && targetIndex < history.length - 1;
+        const hasPendingReply =
+          Boolean(replyStateByChat[activeChatId] || chatStore.getState().replyStateByChat?.[activeChatId]) ||
+          replyQueueRef.current.some((task) => task.chatId === activeChatId);
+        if (message.role === "user" && (hasDependentTurns || hasPendingReply)) {
+          cancelChatWork(activeChatId);
+        }
         let nextHistory: ChatMessage[];
         let nextEpoch = activeChat.historyEpoch;
         if (hasDependentTurns) {
-          cancelChatWork(activeChatId);
           const mutation = await editMessageAndTruncate({
             id: message.id,
             content: nextContent,
@@ -1952,6 +2091,7 @@ export function useChatOrchestration(
       editingMessageDraft,
       messagesByChat,
       persistMemory,
+      replyStateByChat,
       setMessageActionBusyId,
       setChats,
       setMemoryByChat,
@@ -1969,7 +2109,19 @@ export function useChatOrchestration(
         setNotice({ kind: "error", message: AI_NOT_RUNNING_MESSAGE });
         return;
       }
-      const history = messagesByChat[activeChatId] ?? [];
+      if (
+        sendingChatIdsRef.current.has(activeChatId) ||
+        replyStateByChat[activeChatId] ||
+        chatStore.getState().replyStateByChat?.[activeChatId] ||
+        chatStore.getState().messageActionBusyId ||
+        replyQueueRef.current.some((task) => task.chatId === activeChatId)
+      ) {
+        return;
+      }
+      const chatId = activeChatId;
+      const cancelToken = getChatCancelToken(chatId);
+      const isCancelled = () => getChatCancelToken(chatId) !== cancelToken;
+      const history = messagesByChat[chatId] ?? [];
       const targetIndex = history.findIndex((entry) => entry.id === message.id);
       if (targetIndex < 0) {
         setNotice({ kind: "error", message: "Message not found in active chat." });
@@ -1982,26 +2134,30 @@ export function useChatOrchestration(
         });
         return;
       }
+      abortBackgroundWork();
       setMessageActionBusyId(message.id);
       try {
         const beforeTarget = history.slice(0, targetIndex);
         let responders = chatParticipantIds(
           activeChat,
-          participantsByChat[activeChatId],
+          participantsByChat[chatId],
         );
         if (isGroupChatMode(activeChat, responders)) {
           try {
-            const authoritative = dedupeIds(await listChatParticipants(activeChatId));
+            const authoritative = dedupeIds(await listChatParticipants(chatId));
             if (authoritative.length > 0) {
               responders = authoritative;
               setParticipantsByChat((prev) => ({
                 ...prev,
-                [activeChatId]: authoritative,
+                [chatId]: authoritative,
               }));
             }
           } catch {
             // Fall back to the local roster if backend hydration fails during regenerate.
           }
+        }
+        if (isCancelled()) {
+          throw new Error(GENERATION_CANCELLED_MESSAGE);
         }
         if (responders.length === 0 && message.speakerCharacterId) {
           responders = [message.speakerCharacterId];
@@ -2030,13 +2186,13 @@ export function useChatOrchestration(
           }
           try {
             memoryHits = await resolveMemorySnippets({
-              chatId: activeChatId,
+              chatId,
               query: querySource,
               limit: 6,
               speakerCharacterId: speaker?.id,
               retrievalHints: buildResponseRetrievalHints({
                 speaker,
-                userProfile: effectiveUserProfile(activeChatId) ?? userProfile ?? undefined,
+                userProfile: effectiveUserProfile(chatId) ?? userProfile ?? undefined,
                 relationshipState: activeRelationshipState,
               }),
             });
@@ -2044,14 +2200,19 @@ export function useChatOrchestration(
             memoryHits = [];
           }
         }
+        if (isCancelled()) {
+          throw new Error(GENERATION_CANCELLED_MESSAGE);
+        }
         memoryHits = filterRegenerationMemoryHits(memoryHits, message);
-        setActiveContextHits(contextHits);
-        setActiveMemoryHits(memoryHits);
-        setReplyState(activeChatId, "streaming");
+        if (chatStore.getState().activeChatId === chatId) {
+          setActiveContextHits(contextHits);
+          setActiveMemoryHits(memoryHits);
+        }
+        setReplyState(chatId, "streaming");
         const groupMode = isGroupChatMode(activeChat, responders);
         const regenerated = normalizeReplyGenerationResult(
           await streamAssistantReplyText({
-            chatId: activeChatId,
+            chatId,
             expectedHistoryEpoch: activeChat.historyEpoch,
             speaker,
             mode: groupMode ? "group" : "single",
@@ -2071,7 +2232,7 @@ export function useChatOrchestration(
             contextHits,
             memoryHits,
             relationshipState: activeRelationshipState,
-            userProfile: effectiveUserProfile(activeChatId) ?? userProfile ?? undefined,
+            userProfile: effectiveUserProfile(chatId) ?? userProfile ?? undefined,
             runtimeEndpoint: runtime.endpoint,
             activeModelName: activeModel?.name ?? "local-model",
             samplingTemperature,
@@ -2115,29 +2276,51 @@ export function useChatOrchestration(
             saved.speakerCharacterId ?? message.speakerCharacterId,
           content: saved.content || regeneratedText,
         };
-        const nextHistory = history.map((entry) =>
-          entry.id === merged.id ? merged : entry,
-        );
-        setMessagesByChat((prev) => ({ ...prev, [activeChatId]: nextHistory }));
+        let nextHistory: ChatMessage[] = [];
+        setMessagesByChat((prev) => {
+          const base = prev[chatId] ?? history;
+          nextHistory = base.map((entry) =>
+            entry.id === merged.id ? merged : entry,
+          );
+          return { ...prev, [chatId]: nextHistory };
+        });
+        if (nextHistory.length === 0) {
+          nextHistory = history.map((entry) =>
+            entry.id === merged.id ? merged : entry,
+          );
+        }
+        void extensionRegistry.afterReply({
+          chatId: merged.chatId,
+          messageId: merged.id,
+          speakerCharacterId: merged.speakerCharacterId,
+          content: merged.content,
+        });
         await persistMemory(
-          activeChatId,
+          chatId,
           filterGenerationFailureMessages(nextHistory),
           activeChat.historyEpoch,
         );
         setNotice({ kind: "info", message: "Assistant message regenerated." });
       } catch (error) {
-        if (isGenerationCancelledError(error) || isHistoryEpochConflictError(error)) {
+        if (
+          isCancelled() ||
+          isGenerationCancelledError(error) ||
+          isHistoryEpochConflictError(error)
+        ) {
           setNotice({ kind: "info", message: "Generation stopped." });
           return;
         }
         setNotice({ kind: "error", message: normalizeError(error) });
       } finally {
-        setStreaming(activeChatId, null);
-        setReplyState(activeChatId, null);
+        if (!isCancelled()) {
+          setStreaming(chatId, null);
+          setReplyState(chatId, null);
+        }
         setMessageActionBusyId(null);
       }
     },
     [
+      abortBackgroundWork,
       activeCharacter,
       activeChat,
       activeChatId,
@@ -2146,9 +2329,11 @@ export function useChatOrchestration(
       activeParticipants,
       activeRelationshipState,
       charMap,
+      getChatCancelToken,
       messagesByChat,
       participantsByChat,
       persistMemory,
+      replyStateByChat,
       runtime.endpoint,
       runtime.status,
       samplingMaxTokens,
@@ -2313,8 +2498,8 @@ export function useChatOrchestration(
     if (!activeChatId) {
       return;
     }
-    generationAbortByChatRef.current[activeChatId]?.abort();
-  }, [activeChatId]);
+    cancelChatWork(activeChatId);
+  }, [activeChatId, cancelChatWork]);
 
   return {
     activeChat,

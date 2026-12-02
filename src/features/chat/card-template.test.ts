@@ -15,4 +15,13 @@ describe("renderCardTemplate", () => {
     expect(renderCardTemplate("Hello {{user}}, I am {{char}}.", { characterName: "Nia" }))
       .toBe("Hello you, I am Nia.");
   });
+
+  it("handles replacement dollar sequences and nested placeholder names in a single pass", () => {
+    expect(
+      renderCardTemplate("Hi {{user}}, meet {{char}}.", {
+        characterName: "{{user}} $& $$ $1",
+        userName: "$& $$ Ari",
+      }),
+    ).toBe("Hi $& $$ Ari, meet {{user}} $& $$ $1.");
+  });
 });

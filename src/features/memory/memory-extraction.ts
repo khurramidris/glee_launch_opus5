@@ -14,6 +14,7 @@ import type {
   MemoryScope,
 } from "../../types";
 import { resolveChatCompletionsUrl } from "../app/app-domain";
+import { fitChatMessagesToContextWindow } from "../chat/runtime-adapters/token-budget";
 
 /** Least time between two extraction attempts for the same chat. */
 export const MEMORY_EXTRACTION_MIN_INTERVAL_MS = 60 * 1000;
@@ -121,13 +122,10 @@ function stripThinking(raw: string): string {
  * fences are ignored, and output cut off mid-way is closed after its last
  * complete value so earlier entries survive.
  */
-export function extractJsonObject(raw: string): string | null {
-  const text = stripThinking(raw).replace(/```(?:json)?/gi, " ");
-  const start = text.indexOf("{");
-  if (start < 0) {
-    return null;
-  }
-
+function tryExtractJsonCandidate(
+  text: string,
+  start: number,
+): { candidate: string; complete: boolean } | null {
   const stack: string[] = [];
   let inString = false;
   let escaped = false;
@@ -154,7 +152,7 @@ export function extractJsonObject(raw: string): string | null {
     } else if (char === "}" || char === "]") {
       stack.pop();
       if (stack.length === 0) {
-        return text.slice(start, index + 1);
+        return { candidate: text.slice(start, index + 1), complete: true };
       }
       lastClosed = index;
       closersAtLastClosed = [...stack].reverse();
@@ -163,7 +161,44 @@ export function extractJsonObject(raw: string): string | null {
   if (lastClosed < 0) {
     return null;
   }
-  return text.slice(start, lastClosed + 1) + closersAtLastClosed.join("");
+  return {
+    candidate: text.slice(start, lastClosed + 1) + closersAtLastClosed.join(""),
+    complete: false,
+  };
+}
+
+function isParsableJsonObject(candidate: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(stripTrailingCommas(candidate));
+    return Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+export function extractJsonObject(raw: string): string | null {
+  const text = stripThinking(raw).replace(/```(?:json)?/gi, " ");
+  let fallback: string | null = null;
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf("{", searchFrom);
+    if (start < 0) {
+      break;
+    }
+    const extracted = tryExtractJsonCandidate(text, start);
+    if (extracted) {
+      if (fallback === null) {
+        fallback = extracted.candidate;
+      }
+      if (isParsableJsonObject(extracted.candidate)) {
+        return extracted.candidate;
+      }
+    }
+    searchFrom = start + 1;
+  }
+
+  return fallback;
 }
 
 function stripTrailingCommas(json: string): string {
@@ -556,6 +591,9 @@ async function requestExtraction(
   } else {
     signal?.addEventListener("abort", abortFromUpstream, { once: true });
   }
+  const fitted = fitChatMessagesToContextWindow(messages, {
+    maxOutputTokens: MAX_OUTPUT_TOKENS,
+  });
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const send = (jsonMode: boolean) =>
@@ -564,21 +602,32 @@ async function requestExtraction(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model,
-          messages,
+          messages: fitted.messages,
           stream: false,
           cache_prompt: true,
           chat_template_kwargs: { enable_thinking: false },
           temperature: TEMPERATURE,
-          max_tokens: MAX_OUTPUT_TOKENS,
+          max_tokens: fitted.maxOutputTokens,
           ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
         }),
         signal: controller.signal,
       });
     let response = await send(jsonModeSupported);
-    if (!response.ok && jsonModeSupported && response.status >= 400 && response.status < 500) {
-      // This server build rejects constrained output; the tolerant parser covers plain text.
-      jsonModeSupported = false;
-      response = await send(false);
+    if (
+      !response.ok &&
+      jsonModeSupported &&
+      (response.status === 400 || response.status === 422)
+    ) {
+      const errorText = await response.text().catch(() => "");
+      const isContextOverflow =
+        /exceed_context_size|context\s*(?:size|length|window)|too\s+many\s+tokens|prompt\s+is\s+too\s+long/i.test(
+          errorText,
+        );
+      if (!isContextOverflow) {
+        // This server build rejects constrained output; the tolerant parser covers plain text.
+        jsonModeSupported = false;
+        response = await send(false);
+      }
     }
     if (!response.ok) {
       throw new Error(`memory extraction request failed with status ${response.status}`);

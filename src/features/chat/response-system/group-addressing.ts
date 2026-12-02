@@ -73,11 +73,49 @@ function hasDeliberateCommonWordAddress(message: string, candidate: string): boo
   return false;
 }
 
+const TRIVIAL_FIRST_TOKEN_ALIASES = new Set([
+  "the",
+  "a",
+  "an",
+  "my",
+  "our",
+  "your",
+  "his",
+  "her",
+  "dr",
+  "dr.",
+  "mr",
+  "mr.",
+  "mrs",
+  "mrs.",
+  "ms",
+  "ms.",
+  "sir",
+  "lady",
+  "lord",
+  "king",
+  "queen",
+  "prince",
+  "princess",
+  "captain",
+  "prof",
+  "professor",
+  "agent",
+  "detective",
+  "doctor",
+  "master",
+  "miss",
+  "old",
+  "new",
+  "little",
+  "big",
+]);
+
 function uniqueFirstTokenCandidates(participantNames: string[]): Map<string, string[]> {
   const firstTokenMap = new Map<string, string[]>();
   for (const name of participantNames) {
     const firstToken = name.trim().split(/\s+/)[0]?.toLowerCase();
-    if (!firstToken || firstToken.length < 3) {
+    if (!firstToken || firstToken.length < 3 || TRIVIAL_FIRST_TOKEN_ALIASES.has(firstToken)) {
       continue;
     }
     const existing = firstTokenMap.get(firstToken) ?? [];
