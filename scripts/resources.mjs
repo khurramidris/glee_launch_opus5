@@ -16,7 +16,18 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
@@ -51,18 +62,37 @@ function modelFor(manifest, role, platform) {
   );
 }
 
-function check() {
-  const manifest = readManifest();
+export function validateManifest(manifest) {
   const failures = [];
+  if (!manifest || typeof manifest !== "object") {
+    return ["manifest must be an object"];
+  }
   if (manifest.schemaVersion !== 1) failures.push("schemaVersion must be 1");
   for (const mirror of manifest.mirrors ?? []) {
-    if (!/^https:\/\/[^/]+\.[^/]+\//.test(mirror)) failures.push(`mirror must be an https URL ending in '/': ${mirror}`);
+    let parsed;
+    try {
+      parsed = new URL(mirror);
+    } catch {
+      parsed = null;
+    }
+    if (
+      !parsed ||
+      parsed.protocol !== "https:" ||
+      !parsed.hostname.includes(".") ||
+      parsed.search ||
+      parsed.hash ||
+      !mirror.endsWith("/")
+    ) {
+      failures.push(`mirror must be an https URL ending in '/': ${mirror}`);
+    }
   }
+  const models = Array.isArray(manifest.models) ? manifest.models : [];
+  const runtimes = Array.isArray(manifest.runtimes) ? manifest.runtimes : [];
   for (const role of ["chat", "embedding"]) {
-    const defaults = manifest.models.filter((model) => model.role === role && !(model.platforms ?? []).length);
+    const defaults = models.filter((model) => model.role === role && !(model.platforms ?? []).length);
     if (defaults.length !== 1) failures.push(`exactly one default ${role} model is required`);
   }
-  for (const asset of allAssets(manifest)) {
+  for (const asset of [...models, ...runtimes]) {
     const label = asset.id ?? asset.fileName;
     if (!/^[0-9a-f]{64}$/.test(asset.sha256) || /^0+$/.test(asset.sha256)) failures.push(`${label}: sha256 is not pinned`);
     if (!Number.isInteger(asset.sizeBytes) || asset.sizeBytes <= 0) failures.push(`${label}: sizeBytes must be positive`);
@@ -70,10 +100,16 @@ function check() {
     if (!/^[A-Za-z0-9._-]+$/.test(asset.fileName)) failures.push(`${label}: unsafe fileName`);
   }
   for (const platform of REQUIRED_PLATFORMS) {
-    if (!manifest.runtimes.some((runtime) => runtime.platform === platform && !runtime.optional)) {
+    if (!runtimes.some((runtime) => runtime.platform === platform && !runtime.optional)) {
       failures.push(`no required runtime for ${platform}`);
     }
   }
+  return failures;
+}
+
+function check() {
+  const manifest = readManifest();
+  const failures = validateManifest(manifest);
   if (failures.length) {
     console.error(failures.map((failure) => `- ${failure}`).join("\n"));
     process.exit(1);
@@ -106,10 +142,14 @@ async function download(asset, destination) {
   }
   mkdirSync(path.dirname(destination), { recursive: true });
   for (let attempt = 1; attempt <= 3; attempt++) {
+    const partial = `${destination}.part`;
     try {
-      const response = await fetch(asset.url, { redirect: "follow" });
+      const response = await fetch(asset.url, {
+        redirect: "follow",
+        signal: AbortSignal.timeout(10 * 60_000),
+      });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const partial = `${destination}.part`;
+      if (!response.body) throw new Error(`Empty response body for ${asset.fileName}`);
       await pipeline(Readable.fromWeb(response.body), createWriteStream(partial));
       const size = statSync(partial).size;
       const digest = await sha256File(partial);
@@ -119,6 +159,13 @@ async function download(asset, destination) {
       renameSync(partial, destination);
       return destination;
     } catch (error) {
+      if (existsSync(partial)) {
+        try {
+          unlinkSync(partial);
+        } catch {
+          // best effort cleanup of incomplete part file
+        }
+      }
       if (attempt === 3) throw error;
       console.warn(`retrying ${asset.fileName}: ${error.message}`);
     }
@@ -172,7 +219,7 @@ async function gpuCheck(port, key) {
   return body.choices?.[0]?.message?.content ?? "";
 }
 
-function answerLooksRight(answer) {
+export function answerLooksRight(answer) {
   const text = answer.toLowerCase();
   const first = text.replace(/^[^\p{L}\p{N}]+/u, "").split(/[^\p{L}\p{N}]/u)[0];
   return first === "4" || first === "four" || text.includes("= 4") || text.includes("is 4");
@@ -209,6 +256,42 @@ function reportEvalCases(reportFile) {
   if (process.env.GITHUB_ACTIONS) console.log("::endgroup::");
 }
 
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const address = srv.address();
+      if (!address || typeof address === "string") {
+        srv.close(() => reject(new Error("Could not determine free port")));
+        return;
+      }
+      const { port } = address;
+      srv.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
+
+async function stopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  await new Promise((resolve) => {
+    const forceTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      resolve();
+    }, 5000);
+    child.once("exit", () => {
+      clearTimeout(forceTimer);
+      resolve();
+    });
+    child.kill();
+  });
+}
+
 async function smoke({ runEval }) {
   const manifest = readManifest();
   const platform = currentPlatform();
@@ -227,7 +310,11 @@ async function smoke({ runEval }) {
   mkdirSync(engineDir, { recursive: true });
   if (runtime.archive === "zip") {
     if (process.platform === "win32") {
-      await run("powershell", ["-NoProfile", "-Command", `Expand-Archive -Force -Path '${archive}' -DestinationPath '${engineDir}'`]);
+      await run(
+        "powershell",
+        ["-NoProfile", "-Command", "Expand-Archive -Force -LiteralPath $env:GLEE_ARCHIVE -DestinationPath $env:GLEE_DEST"],
+        { env: { ...process.env, GLEE_ARCHIVE: archive, GLEE_DEST: engineDir } },
+      );
     } else {
       await run("unzip", ["-o", "-q", archive, "-d", engineDir]);
     }
@@ -239,40 +326,45 @@ async function smoke({ runEval }) {
   const key = randomBytes(24).toString("hex");
   const keyFile = path.join(work, "server.key");
   writeFileSync(keyFile, key);
-  const port = 18080;
+  const chatPort = await findFreePort();
+  let embedPort = await findFreePort();
+  while (embedPort === chatPort) {
+    embedPort = await findFreePort();
+  }
   const startChat = (offload) =>
-    spawn(server, ["-m", chatModel, "--host", "127.0.0.1", "--port", String(port), "--api-key-file", keyFile, "--no-webui", "--no-slots", ...CHAT_ARGS, ...offload], {
+    spawn(server, ["-m", chatModel, "--host", "127.0.0.1", "--port", String(chatPort), "--api-key-file", keyFile, "--no-webui", "--no-slots", ...CHAT_ARGS, ...offload], {
       cwd: path.dirname(server),
       stdio: ["ignore", "inherit", "inherit"],
     });
   let chatServer = startChat(runtime.backend === "cpu" ? ["-ngl", "0"] : []);
-  const embedServer = spawn(server, ["-m", embeddingModel, "--host", "127.0.0.1", "--port", String(port + 1), "--embeddings", "--pooling", "cls", "-ngl", "0", "--no-webui"], {
+  const embedServer = spawn(server, ["-m", embeddingModel, "--host", "127.0.0.1", "--port", String(embedPort), "--api-key-file", keyFile, "--embeddings", "--pooling", "cls", "-ngl", "0", "--no-webui"], {
     cwd: path.dirname(server),
     stdio: ["ignore", "ignore", "inherit"],
   });
   try {
-    await waitForHealth(port, chatServer, "chat");
+    await waitForHealth(chatPort, chatServer, "chat");
     if (runtime.backend !== "cpu") {
       // Mirrors gpu_check::verify in the app: a GPU can come up healthy and still
       // compute garbage (GitHub's virtual macOS GPU does), so check, then use the CPU.
-      const answer = await gpuCheck(port, key);
+      const answer = await gpuCheck(chatPort, key);
       if (answerLooksRight(answer)) {
         notice("gpu check", `${runtime.backend} answered ${JSON.stringify(answer)}`);
       } else {
         notice("gpu check failed", `${runtime.backend} answered ${JSON.stringify(answer.slice(0, 60))}; continuing on the CPU like the app does`);
-        const exited = chatServer.exitCode === null ? new Promise((resolve) => chatServer.once("exit", resolve)) : null;
-        chatServer.kill();
-        await exited;
+        await stopChild(chatServer);
         chatServer = startChat(["-ngl", "0", "--device", "none"]);
-        await waitForHealth(port, chatServer, "chat (CPU)");
-        const cpuAnswer = await gpuCheck(port, key);
+        await waitForHealth(chatPort, chatServer, "chat (CPU)");
+        const cpuAnswer = await gpuCheck(chatPort, key);
         if (!answerLooksRight(cpuAnswer)) throw new Error(`CPU answer also looked wrong: ${JSON.stringify(cpuAnswer)}`);
       }
     }
-    await waitForHealth(port + 1, embedServer, "embedding");
-    const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
+    await waitForHealth(embedPort, embedServer, "embedding");
+    const endpoint = `http://127.0.0.1:${chatPort}/v1/chat/completions`;
+    const embedEndpoint = `http://127.0.0.1:${embedPort}/v1/embeddings`;
     const unauthorized = await fetch(endpoint, { method: "POST" });
     if (unauthorized.status !== 401) throw new Error(`expected 401 without the API key, got ${unauthorized.status}`);
+    const unauthorizedEmbed = await fetch(embedEndpoint, { method: "POST" });
+    if (unauthorizedEmbed.status !== 401) throw new Error(`expected 401 without the embedding API key, got ${unauthorizedEmbed.status}`);
     const headers = { "Content-Type": "application/json", Authorization: `Bearer ${key}` };
     const body = {
       messages: [
@@ -291,8 +383,8 @@ async function smoke({ runEval }) {
     const deltas = streamText.split("\n").filter((line) => line.startsWith("data: {")).length;
     if (deltas < 5 || !streamText.includes("[DONE]")) throw new Error(`streaming looked wrong: ${streamText.slice(0, 300)}`);
 
-    const embeddingResponse = await (await fetch(`http://127.0.0.1:${port + 1}/v1/embeddings`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input: "hello world" }),
+    const embeddingResponse = await (await fetch(embedEndpoint, {
+      method: "POST", headers, body: JSON.stringify({ input: "hello world" }),
     })).json();
     const dimensions = embeddingResponse.data?.[0]?.embedding?.length ?? 0;
     if (dimensions !== 384) throw new Error(`expected 384 embedding dimensions, got ${dimensions}`);
@@ -304,7 +396,7 @@ async function smoke({ runEval }) {
         await run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["exec", "vitest", "run", "--config", "vitest.eval.config.ts"], {
           cwd: root,
           shell: process.platform === "win32",
-          env: { ...process.env, GLEE_MODEL_EVAL_ENDPOINT: `http://127.0.0.1:${port}`, GLEE_MODEL_EVAL_API_KEY: key, GLEE_MODEL_EVAL_REPORT: reportFile },
+          env: { ...process.env, GLEE_MODEL_EVAL_ENDPOINT: `http://127.0.0.1:${chatPort}`, GLEE_MODEL_EVAL_API_KEY: key, GLEE_MODEL_EVAL_REPORT: reportFile },
         });
       } finally {
         reportEvalCases(reportFile);
@@ -312,22 +404,32 @@ async function smoke({ runEval }) {
       notice("eval passed", "Glee's prompt pipeline met the minimum pass rate with the shipped model");
     }
   } finally {
-    chatServer.kill();
-    embedServer.kill();
+    await Promise.allSettled([stopChild(chatServer), stopChild(embedServer)]);
   }
 }
 
-const [command, ...rest] = process.argv.slice(2);
-try {
-  if (command === "check") check();
-  else if (command === "set-mirror") setMirror(rest[0]);
-  else if (command === "mirror") await mirror(rest[0]);
-  else if (command === "smoke") await smoke({ runEval: rest.includes("--eval") });
-  else {
-    console.error("usage: resources.mjs check | set-mirror <url> | mirror <out-dir> | smoke [--eval]");
-    process.exit(2);
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const invoked = path.resolve(process.argv[1]);
+  const current = path.resolve(import.meta.filename);
+  return process.platform === "win32"
+    ? invoked.toLowerCase() === current.toLowerCase()
+    : invoked === current;
+}
+
+if (isMainModule()) {
+  const [command, ...rest] = process.argv.slice(2);
+  try {
+    if (command === "check") check();
+    else if (command === "set-mirror") setMirror(rest[0]);
+    else if (command === "mirror") await mirror(rest[0]);
+    else if (command === "smoke") await smoke({ runEval: rest.includes("--eval") });
+    else {
+      console.error("usage: resources.mjs check | set-mirror <url> | mirror <out-dir> | smoke [--eval]");
+      process.exit(2);
+    }
+  } catch (error) {
+    console.error(process.env.GITHUB_ACTIONS ? `::error title=resources ${command}::${String(error.message ?? error).replaceAll("\n", "%0A")}` : error);
+    process.exit(1);
   }
-} catch (error) {
-  console.error(process.env.GITHUB_ACTIONS ? `::error title=resources ${command}::${String(error.message ?? error).replaceAll("\n", "%0A")}` : error);
-  process.exit(1);
 }

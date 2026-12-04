@@ -26,8 +26,9 @@ Bootstrapper to download and install WebView2 during setup.
 ## Update checks
 
 Glee checks for new versions by fetching one small public file (`latest.json`)
-from the project's GitHub releases about 20 seconds after it starts and then
-after that no more than once every few hours. The request carries no account, device identifier, or
+from the project's GitHub releases about 20 seconds after it starts, then up to
+once every 24 hours (and at most once every 6 hours when you return to the
+window). The request carries no account, device identifier, or
 information about your chats; like any web request, GitHub sees your IP address
 and that Glee (with its version number) asked for the file. When you choose to
 download an update, the installer comes from GitHub and is checked against a

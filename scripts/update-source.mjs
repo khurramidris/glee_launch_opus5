@@ -48,7 +48,16 @@ function set(url) {
   check();
 }
 
-if (process.argv[1] === import.meta.filename) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const invoked = path.resolve(process.argv[1]);
+  const current = path.resolve(import.meta.filename);
+  return process.platform === "win32"
+    ? invoked.toLowerCase() === current.toLowerCase()
+    : invoked === current;
+}
+
+if (isMainModule()) {
   const [command, argument] = process.argv.slice(2);
   if (command === "check") check();
   else if (command === "set") set(argument);

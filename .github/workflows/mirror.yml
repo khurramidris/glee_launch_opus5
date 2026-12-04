@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: mirror-upload
+  cancel-in-progress: false
+
 jobs:
   upload:
     runs-on: ubuntu-24.04
@@ -27,8 +31,19 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
-          ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          TARGET: s3://${{ vars.R2_BUCKET }}/${{ vars.R2_PREFIX }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PREFIX: ${{ vars.R2_PREFIX }}
         run: |
-          aws s3 cp mirror-out "$TARGET" --recursive --endpoint-url "$ENDPOINT" --cache-control "public, max-age=31536000, immutable"
-          echo "::notice title=Mirror uploaded::Set the repository variable GLEE_DOWNLOAD_MIRROR to your bucket's public URL${{ vars.R2_PREFIX && ' plus ' || '' }}${{ vars.R2_PREFIX }} and build a new release."
+          for var in R2_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_BUCKET; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required configuration value: ${var}"
+              exit 1
+            fi
+          done
+          command -v aws >/dev/null 2>&1 || { echo "::error::aws CLI is not installed on runner"; exit 1; }
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          TARGET="s3://${R2_BUCKET}/${R2_PREFIX}"
+          aws s3 sync mirror-out "$TARGET" --endpoint-url "$ENDPOINT" --cache-control "public, max-age=31536000, immutable"
+          prefix_note="${R2_PREFIX:+ plus ${R2_PREFIX}}"
+          echo "::notice title=Mirror uploaded::Set the repository variable GLEE_DOWNLOAD_MIRROR to your bucket's public URL${prefix_note} and build a new release."

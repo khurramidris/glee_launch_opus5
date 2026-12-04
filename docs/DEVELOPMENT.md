@@ -9,7 +9,7 @@
 
   ```sh
   sudo apt install libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
-    libayatana-appindicator3-dev librsvg2-dev build-essential pkg-config
+    libayatana-appindicator3-dev librsvg2-dev patchelf build-essential pkg-config
   ```
 
 ## Running the app
@@ -29,7 +29,9 @@ development only (CPU).
 | --- | --- |
 | `pnpm app:dev` | Run the desktop app with hot reload |
 | `pnpm app:build` | Build an installer for the current platform |
-| `pnpm check` | Version check, manifest check, lint, type-check, unit tests |
+| `pnpm check` | Version check, manifest check, update source check, lint, type-check, unit and script tests |
+| `pnpm check:ci` | Same as `pnpm check`, with Vitest coverage thresholds enforced |
+| `pnpm test:coverage` | Run unit tests and generate V8 coverage reports |
 | `pnpm test:rust` | Rust unit and integration tests |
 | `pnpm resources:smoke` | Download this platform's model and engine and chat with them |
 | `pnpm eval:model` | The smoke test plus Glee's prompt pipeline against the real model |

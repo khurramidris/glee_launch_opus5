@@ -14,7 +14,9 @@ licenses. License texts are included with the app under `legal/third-party/`.
 | SQLite | Local database (compiled into Glee) | Public domain | <https://sqlite.org> |
 | Tauri | Desktop application framework | MIT OR Apache-2.0 | <https://tauri.app> |
 | Microsoft Edge WebView2 (Windows) | Renders the interface | Microsoft software license | <https://developer.microsoft.com/microsoft-edge/webview2/> |
-| React, Zustand, and other npm/Cargo dependencies | Application code | MIT and compatible permissive licenses | See `package.json` and `src-tauri/Cargo.toml` |
+| React, Zustand, and other npm/Cargo dependencies | Application code | MIT, Apache-2.0, BSD, ISC, MPL-2.0 (e.g., `webpki-roots`), and compatible open-source licenses | See `package.json` and `src-tauri/Cargo.toml` |
 
 The Ternary Bonsai 2 model is distributed by PrismML under the Apache License
 2.0; see the `LICENSE` and `NOTICE.txt` files in its Hugging Face repository.
+When mirroring the model (for example via `.github/workflows/mirror.yml`),
+retain its `LICENSE` and `NOTICE.txt` alongside the mirrored files per Apache-2.0 §4.

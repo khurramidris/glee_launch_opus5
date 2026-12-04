@@ -100,7 +100,7 @@ path; see [Pipeline semantics](#pipeline-semantics).
 | Hook | Permission | Receives | Returns |
 | --- | --- | --- | --- |
 | `beforeSend(draft)` | `chat:write` | `{ chatId, text }` | nothing (keep), a new draft `{ chatId, text }`, or `cancelSend(reason?)` |
-| `transformPromptNotes(notes, ctx)` | `prompt:notes` | the current note lines (read-only) and a `NotesContext` | `{ prepend?: string[], append?: string[] }` or nothing |
+| `transformPromptNotes(notes, ctx)` | `prompt:notes` | the current note lines (read-only, or `[]` without `chat:read`) and a `NotesContext` | `{ prepend?: string[], append?: string[] }` or nothing |
 | `afterReply(reply)` | `chat:read` | `{ chatId, messageId, speakerCharacterId?, content }` | nothing (observe only) |
 | `onChatOpened({ chat })` | `chat:read` | `ChatView` | nothing |
 | `onChatClosed({ chat })` | `chat:read` | `ChatView` | nothing |
@@ -255,7 +255,7 @@ untrusted code does not run in-process.
 
 | Permission | Status | Grants |
 | --- | --- | --- |
-| `chat:read` | granted | Real message text and chat titles in message actions and hooks; `afterReply`, `onChatOpened/Closed`; message, character, and persona events. Without it, text and titles arrive as empty strings. |
+| `chat:read` | granted | Real message text, chat titles, and prompt notes in message actions and hooks; `afterReply`, `onChatOpened/Closed`; message, character, and persona events. Without it, text, titles, and prompt notes arrive redacted (empty strings / `[]`). |
 | `chat:write` | granted | Register `beforeSend`. |
 | `prompt:notes` | granted | Register `transformPromptNotes`. |
 | `ui:commands` | granted | Register palette commands. |
@@ -539,9 +539,11 @@ code are unchanged. (4) Add install UI, hash and signature checks.
 
 ## How to wire it in
 
-Names below are the nearest existing functions; line numbers move, so search
-for them. Nothing in `src/extensions/` imports the app, so each step is
-additive.
+Steps 1–6 below are already wired in the app (`src/extensions-runtime.ts`,
+`src/features/extensions/extension-slots.tsx`, `src/features/app/app-events.ts`,
+`src/features/chat/use-chat-orchestration.ts`,
+`src/features/chat/runtime-adapters/llama.ts`, and `src/App.tsx`); step 7
+(pack import UI) remains open. Nothing in `src/extensions/` imports the app.
 
 ### 1. Create and start the registry
 
@@ -676,15 +678,15 @@ persists which snippets are enabled).
 
 ### Wiring checklist
 
-- [ ] Registry created, provider mounted, `start()` called.
-- [ ] `useRegisteredCommands()` appended to palette actions.
-- [ ] Message toolbar slot (component, not hook-in-map).
-- [ ] Composer slot above `GroupReplyControls`/`PersonaPicker`.
-- [ ] Settings: extension sections and an Extensions manager list.
-- [ ] `beforeSend` in `sendMessage`.
-- [ ] `buildTurnNoteLines` + `turnNotes` override + `transformPromptNotes` in `streamAssistantReplyText`.
-- [ ] `afterReply` after the persisted reply.
-- [ ] `app-events.ts` store subscriber and chat opened/closed.
+- [x] Registry created, provider mounted, `start()` called.
+- [x] `useRegisteredCommands()` appended to palette actions.
+- [x] Message toolbar slot (component, not hook-in-map).
+- [x] Composer slot above `GroupReplyControls`/`PersonaPicker`.
+- [x] Settings: extension sections and an Extensions manager list.
+- [x] `beforeSend` in `sendMessage`.
+- [x] `buildTurnNoteLines` + `turnNotes` override + `transformPromptNotes` in `streamAssistantReplyText`.
+- [x] `afterReply` after the persisted reply.
+- [x] `app-events.ts` store subscriber and chat opened/closed.
 - [ ] Pack import UI with `applyPack` targets.
 
 ## Writing and testing an extension

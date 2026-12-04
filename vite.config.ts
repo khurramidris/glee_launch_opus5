@@ -1,19 +1,17 @@
-/// <reference types="vitest/config" />
-
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
-export default defineConfig(async () => ({
+export default defineConfig({
   plugins: [react()],
 
   build: {
     rollupOptions: {
       output: {
-        manualChunks(id) {
+        manualChunks(id: string) {
           if (!id.includes("node_modules")) {
             return undefined;
           }
@@ -43,10 +41,10 @@ export default defineConfig(async () => ({
       reporter: ["text", "json-summary", "lcov"],
       reportsDirectory: ".artifacts/coverage",
       thresholds: {
-        statements: 65,
-        branches: 65,
-        functions: 60,
-        lines: 65,
+        statements: 78,
+        branches: 72,
+        functions: 73,
+        lines: 78,
       },
     },
   },
@@ -72,4 +70,4 @@ export default defineConfig(async () => ({
       ignored: ["**/src-tauri/**"],
     },
   },
-}));
+});

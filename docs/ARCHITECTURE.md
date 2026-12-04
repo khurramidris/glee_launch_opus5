@@ -83,7 +83,7 @@ into the app.
 
 | Area | Role | Size / shape |
 | --- | --- | --- |
-| `App.tsx` | Layout, every modal, palette actions, message list, composer | about 5,000 lines, one component with roughly 45 `useState`/`useRef` calls |
+| `App.tsx` | Layout, modals, palette actions, workspace orchestration (`features/chat/chat-message-feed.tsx`, `features/chat/chat-composer.tsx`, and `features/characters/character-avatar.tsx` extracted) | shell component plus extracted feed/composer/avatar modules |
 | `features/*` | Domain hooks and pure helpers (`use-personas`, `use-character-management`, `theme-domain`, ...) | small files, mostly tested |
 | `features/chat/response-system/` | Pure prompt pipeline: interpret, plan, rank, compile | no React, no stores, no IPC |
 | `features/chat/runtime-adapters/llama.ts` | Turns a compiled prompt into llama-server chat messages | pure |
@@ -177,14 +177,14 @@ reason the step is worth doing first.
 
 | # | Step | What moves where | Risk | Why now |
 | --- | --- | --- | --- | --- |
-| 1 | **Wire the extension registry** | `ExtensionProvider` at the root; palette, message toolbar, composer slot, and Settings sections read from it (see [EXTENSIONS.md](EXTENSIONS.md#how-to-wire-it-in)). Built-ins register at startup | Low: additive, behind empty lists | Creates the seams the rest of the roadmap uses; no behaviour change until something registers |
-| 2 | **Chat pipeline seams** | Add `beforeSend`, turn-notes override, and `afterReply` call sites in `use-chat-orchestration.ts` and `llama.ts` | Low-medium: hot path, but every hook fails open | Makes later features (and plugins) additions instead of edits |
+| 1 | **Wire the extension registry** | **Done** (`src/extensions-runtime.ts`, `src/main.tsx`, `src/features/extensions/extension-slots.tsx`, palette, Settings) | Low: additive | Extension seams live |
+| 2 | **Chat pipeline seams** | **Done** (`beforeSend`, `transformPromptNotes`, and `afterReply` in `use-chat-orchestration.ts` and `llama.ts`) | Low-medium | Chat hooks fail open |
 | 3 | **Extract Settings sections** | One file per section under `features/settings/` (theme, runtime, backups, diagnostics, extensions manager), each reading its own stores; `App.tsx` renders a list | Low: moves JSX, no logic | Biggest cut of `App.tsx` with the least coupling |
-| 4 | **Extract the message list** | `features/chat/message-list.tsx` + `message-bubble.tsx` (memoised per message); bubble toolbar becomes a component with the extension actions slot | Medium: streaming scroll-pinning refs must move with it | Fixes full-tree re-render on every token |
-| 5 | **Extract the composer** | `features/chat/composer.tsx` owning draft, textarea sizing, send; slots for persona picker, group controls, extension tools | Medium: focus and IME behaviour | Removes the largest props cluster |
-| 6 | **Extract modals** | Group builder, profile, character profile, onboarding into `features/*/` components that take ids, not state | Low-medium | Each is self-contained; shrinks `App.tsx` below 1,500 lines |
-| 7 | **Split orchestration** | `reply-queue.ts` (queue + abort), `reply-stream.ts` (request, SSE, repair), `reply-persist.ts` (append, memory refresh), thin `use-chat-orchestration.ts` composing them | High: the core loop; do it with the existing orchestration tests as a net and one commit per piece | Only after steps 1-2, so the new modules have stable seams |
-| 8 | **Event emission from stores** | Emit `chat:message-added`, `runtime:status-changed`, `character:changed`, `persona:changed` into the registry's bus from a single `app-events.ts` subscriber, not from every call site | Low | Feeds extensions without coupling stores to them |
+| 4 | **Extract the message list** | **Done** (`src/features/chat/chat-message-feed.tsx` with `React.memo` bubbles and fixed streaming timer) | Medium | Fixes full-tree re-render on every token |
+| 5 | **Extract the composer** | **Done** (`src/features/chat/chat-composer.tsx` owning draft slice + send + extensions slot) | Medium | Removes the largest props cluster |
+| 6 | **Extract modals** | Group builder, profile, character profile, onboarding into `features/*/` components that take ids, not state | Low-medium | Each is self-contained; shrinks `App.tsx` further |
+| 7 | **Split orchestration** | `reply-queue.ts` (queue + abort), `reply-stream.ts` (request, SSE, repair), `reply-persist.ts` (append, memory refresh), thin `use-chat-orchestration.ts` composing them | High: the core loop; do it with the existing orchestration tests as a net and one commit per piece | Gives the core loop smaller review units |
+| 8 | **Event emission from stores** | **Done** (`src/features/app/app-events.ts` emits `chat:message-added`, `chat:message-deleted`, `chat:cleared`, `runtime:status-changed`, `character:changed`, `persona:changed`) | Low | Feeds extensions without coupling stores to them |
 | 9 | **Stores stop calling IPC** | Move fetching into `features/*` hooks or a service layer; stores keep state and pure reducers | Medium: wide but mechanical | Makes stores testable and reusable |
 | 10 | **Split `api/tauri.ts`** | `api/characters.ts`, `api/chats.ts`, `api/runtime.ts`, ... re-exported from `api/index.ts` so imports do not change | Low | Pure file moves |
 | 11 | **Split `lib.rs`** | `commands/{resources,runtime,characters,chats,memory,settings,...}.rs` each with its handlers and tests; `lib.rs` keeps `run()` and the handler list | Low-medium: mechanical, but one big diff; do it when no other Rust work is in flight | Smaller review units, parallel work |

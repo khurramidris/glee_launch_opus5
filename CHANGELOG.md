@@ -10,8 +10,9 @@ All notable changes to Glee are documented here. Glee follows
   together across chats. Memories are written in the background, recalled when
   relevant, and shown in a Memories screen where you can edit, pin or delete
   them.
-- **Update notifications:** Glee tells you when a newer version exists and can
-  download and open the installer for you (Settings, Updates).
+- **Update notifications:** Glee checks GitHub for new versions and offers a
+  one-click download that is verified against SHA-256 before opening the
+  installer. Turn checks off under **Settings → Updates**.
 - **Finish setup from inside the app:** an interrupted AI download resumes from
   where it stopped, with a banner and progress, no restart needed.
 - **Extensions foundation:** an internal extension registry, safe data packs,
@@ -29,9 +30,6 @@ All notable changes to Glee are documented here. Glee follows
   backup file from another computer.
 - **Automatic chat summaries:** long chats keep a running summary of what
   scrolled out of the model's context, written by the model in the background.
-- **Update notifications:** Glee checks GitHub for new versions and offers a
-  one-click download that is verified before it opens the installer. Turn it
-  off under Settings → Updates.
 - Chat export and character-card export now open a normal "Save as" window.
 
 ### Improved

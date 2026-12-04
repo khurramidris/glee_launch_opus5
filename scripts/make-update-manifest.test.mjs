@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildManifest, extractChangelogSection, formatNotes, pickInstallers } from "./make-update-manifest.mjs";
+import {
+  buildManifest,
+  extractChangelogSection,
+  formatChecksums,
+  formatNotes,
+  pickInstallers,
+} from "./make-update-manifest.mjs";
 import { validateManifestUrl } from "./update-source.mjs";
 
 const CHANGELOG = `# Changelog
@@ -47,12 +53,32 @@ describe("formatNotes", () => {
 });
 
 describe("pickInstallers", () => {
-  it("finds the installer and disk image for the version", () => {
-    const assets = [{ name: "Glee_0.2.0_x64-setup.exe" }, { name: "Glee_0.2.0_universal.dmg" }, { name: "Glee_0.1.0_x64-setup.exe" }];
+  it("finds the exact installer and disk image for the version", () => {
+    const assets = [
+      { name: "Glee_0.2.0-rc.1_x64-setup.exe" },
+      { name: "Glee_0.2.0_arm64-setup.exe" },
+      { name: "Glee_0.2.0_x64-setup.exe" },
+      { name: "Glee_0.2.0_universal.dmg" },
+      { name: "Glee_0.1.0_x64-setup.exe" },
+    ];
     const picked = pickInstallers(assets, "0.2.0");
     assert.equal(picked["windows-x64"].name, "Glee_0.2.0_x64-setup.exe");
     assert.equal(picked["macos-universal"].name, "Glee_0.2.0_universal.dmg");
+    assert.equal(pickInstallers([{ name: "Glee_0.2.0-rc.1_x64-setup.exe" }], "0.2.0")["windows-x64"], undefined);
     assert.equal(pickInstallers([], "0.2.0")["windows-x64"], undefined);
+  });
+});
+
+describe("formatChecksums", () => {
+  it("formats sorted SHA256SUMS lines", () => {
+    const output = formatChecksums({
+      "windows-x64": file("Glee_0.2.0_x64-setup.exe"),
+      "macos-universal": file("Glee_0.2.0_universal.dmg"),
+    });
+    assert.equal(
+      output,
+      `${SHA}  Glee_0.2.0_universal.dmg\n${SHA}  Glee_0.2.0_x64-setup.exe\n`,
+    );
   });
 });
 
@@ -76,7 +102,9 @@ describe("buildManifest", () => {
     assert.equal("minSupportedVersion" in buildManifest(input), false);
   });
 
-  it("rejects unsafe names, bad checksums, and missing platforms", () => {
+  it("rejects unsafe names, bad checksums, invalid repositories, and missing platforms", () => {
+    assert.throws(() => buildManifest({ ...input, repository: "not-a-repo" }), /Invalid repository/);
+    assert.throws(() => buildManifest({ ...input, repository: "owner/repo/extra" }), /Invalid repository/);
     assert.throws(() => buildManifest({ ...input, files: { ...input.files, "windows-x64": file("../evil.exe") } }), /Unsafe/);
     assert.throws(() => buildManifest({ ...input, files: { ...input.files, "windows-x64": { ...file("a.exe"), sha256: "zz" } } }), /checksum/);
     assert.throws(() => buildManifest({ ...input, files: { "windows-x64": file("a.exe") } }), /required/);

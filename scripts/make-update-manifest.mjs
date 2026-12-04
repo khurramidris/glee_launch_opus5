@@ -42,14 +42,30 @@ export function formatNotes(section) {
 
 /** Picks this version's Windows installer and macOS disk image from a release's assets. */
 export function pickInstallers(assets, version) {
-  const named = (suffix) => assets.find((asset) => asset.name.includes(version) && asset.name.endsWith(suffix));
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const versionPattern = new RegExp(`(?:^|_)${escaped}(?:_|$)`);
+  const named = (suffix) =>
+    assets.find((asset) => versionPattern.test(asset.name) && asset.name.endsWith(suffix));
   return {
-    "windows-x64": named("-setup.exe") ?? named("x64-setup.exe"),
+    "windows-x64": named("x64-setup.exe") ?? named("-setup.exe"),
     "macos-universal": named("universal.dmg") ?? named(".dmg"),
   };
 }
 
+export function formatChecksums(files) {
+  return (
+    Object.values(files)
+      .slice()
+      .sort((a, b) => a.fileName.localeCompare(b.fileName))
+      .map((file) => `${file.sha256}  ${file.fileName}`)
+      .join("\n") + "\n"
+  );
+}
+
 export function buildManifest({ version, repository, tag, releaseDate, notes, minSupportedVersion, files }) {
+  if (typeof repository !== "string" || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repository)) {
+    throw new Error(`Invalid repository: ${repository}`);
+  }
   const base = `https://github.com/${repository}/releases`;
   const assets = {};
   for (const [platform, file] of Object.entries(files)) {
@@ -81,8 +97,10 @@ async function digestAsset(asset, token) {
   const response = await fetch(asset.url, {
     headers: { Accept: "application/octet-stream", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
     redirect: "follow",
+    signal: AbortSignal.timeout(5 * 60_000),
   });
   if (!response.ok) throw new Error(`Could not download ${asset.name}: HTTP ${response.status}`);
+  if (!response.body) throw new Error(`Empty response body for ${asset.name}`);
   const hash = createHash("sha256");
   let size = 0;
   for await (const chunk of response.body) {
@@ -101,10 +119,11 @@ async function main(args) {
   const releasePath = option(args, "--release");
   const repository = option(args, "--repo") ?? process.env.GITHUB_REPOSITORY;
   const out = option(args, "--out") ?? "latest.json";
+  const checksumsOut = option(args, "--checksums");
   const minSupportedVersion = option(args, "--min-supported") || undefined;
   const token = process.env.GITHUB_TOKEN;
   if (!releasePath || !repository || !token) {
-    throw new Error("Usage: make-update-manifest.mjs --release <release.json> --repo <owner/repo> [--out latest.json] (GITHUB_TOKEN required)");
+    throw new Error("Usage: make-update-manifest.mjs --release <release.json> --repo <owner/repo> [--out latest.json] [--checksums SHA256SUMS.txt] (GITHUB_TOKEN required)");
   }
   const { version } = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
   const release = JSON.parse(readFileSync(releasePath, "utf8"));
@@ -130,10 +149,22 @@ async function main(args) {
     files,
   });
   writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`);
+  if (checksumsOut) {
+    writeFileSync(checksumsOut, formatChecksums(files));
+  }
   console.log(`Wrote ${out} for ${tag}: ${Object.values(files).map((file) => `${file.fileName} (${file.sizeBytes} bytes)`).join(", ")}`);
 }
 
-if (process.argv[1] === import.meta.filename) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const invoked = path.resolve(process.argv[1]);
+  const current = path.resolve(import.meta.filename);
+  return process.platform === "win32"
+    ? invoked.toLowerCase() === current.toLowerCase()
+    : invoked === current;
+}
+
+if (isMainModule()) {
   main(process.argv.slice(2)).catch((error) => {
     console.error(error.message);
     process.exit(1);

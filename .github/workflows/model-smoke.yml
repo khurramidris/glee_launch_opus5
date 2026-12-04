@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: model-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   smoke:
     name: Smoke (${{ matrix.os }})
@@ -46,4 +50,13 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: node scripts/resources.mjs check
-      - run: node scripts/resources.mjs smoke ${{ matrix.eval }}
+      - name: Run model smoke test
+        shell: bash
+        env:
+          SMOKE_EVAL: ${{ matrix.eval }}
+        run: |
+          if [ -n "$SMOKE_EVAL" ]; then
+            node scripts/resources.mjs smoke "$SMOKE_EVAL"
+          else
+            node scripts/resources.mjs smoke
+          fi

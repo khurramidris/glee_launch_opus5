@@ -10,7 +10,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,8 +23,15 @@ jobs:
   verify:
     name: Verify release inputs
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Versions match (and the tag, if any)
         run: |
           version=$(node -p "require('./package.json').version")
@@ -28,12 +39,13 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             test "${GITHUB_REF_NAME}" = "v${version}" || { echo "::error::Tag ${GITHUB_REF_NAME} does not match version v${version}"; exit 1; }
           fi
-      - run: node scripts/resources.mjs check
-      - run: node scripts/update-source.mjs check
+      - run: pnpm check
 
   build:
     name: Build (${{ matrix.name }})
     needs: verify
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +75,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Use the download mirror when configured
         if: vars.GLEE_DOWNLOAD_MIRROR != ''
-        run: node scripts/resources.mjs set-mirror "${{ vars.GLEE_DOWNLOAD_MIRROR }}"
+        shell: bash
+        env:
+          GLEE_DOWNLOAD_MIRROR: ${{ vars.GLEE_DOWNLOAD_MIRROR }}
+        run: node scripts/resources.mjs set-mirror "$GLEE_DOWNLOAD_MIRROR"
       - name: Point update checks at this repository's releases
         shell: bash
         run: node scripts/update-source.mjs set "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
@@ -110,6 +125,8 @@ jobs:
   update-manifest:
     name: Publish update manifest
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -117,20 +134,20 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
-      - name: Generate latest.json and attach it to the draft release
+      - name: Generate latest.json and SHA256SUMS.txt and attach them to the draft release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MIN_SUPPORTED_VERSION: ${{ vars.GLEE_MIN_SUPPORTED_VERSION }}
         run: |
           # Draft releases have no tag URL, so find the draft in the release list.
           version=$(node -p "require('./package.json').version")
-          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq "[.[] | select(.draft and .tag_name == \"v${version}\")][0] // empty" > release.json
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq "[.[][] | select(.draft and .tag_name == \"v${version}\")][0] // empty" > release.json
           test -s release.json || { echo "::error::No draft release found for v${version}"; exit 1; }
           node scripts/make-update-manifest.mjs --release release.json --repo "${GITHUB_REPOSITORY}" \
-            --out latest.json --min-supported "${MIN_SUPPORTED_VERSION}"
-          # Replace an older latest.json (for example after re-running the workflow).
-          for id in $(jq -r '.assets[] | select(.name == "latest.json") | .id' release.json); do
+            --out latest.json --checksums SHA256SUMS.txt --min-supported "${MIN_SUPPORTED_VERSION}"
+          # Replace older generated assets (for example after re-running the workflow).
+          for id in $(jq -r '.assets[] | select(.name == "latest.json" or .name == "SHA256SUMS.txt") | .id' release.json); do
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}"
           done
           upload_url=$(jq -r '.upload_url' release.json | sed 's/{.*}//')
@@ -139,3 +156,8 @@ jobs:
             -H "Content-Type: application/json" \
             --data-binary @latest.json \
             "${upload_url}?name=latest.json"
+          curl --fail --silent --show-error -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Content-Type: text/plain; charset=utf-8" \
+            --data-binary @SHA256SUMS.txt \
+            "${upload_url}?name=SHA256SUMS.txt"
