@@ -38,6 +38,7 @@ const EMBEDDING_RUNTIME_OWNER_RECORD_FILE: &str = "embedding-runtime-owner.json"
 #[cfg(test)]
 const DEFAULT_RUNTIME_LOG_LABEL: &str = "runtime";
 const CHAT_RUNTIME_LOG_LABEL: &str = "chat";
+#[cfg(test)]
 const EMBEDDING_RUNTIME_LOG_LABEL: &str = "embedding";
 
 #[cfg(target_os = "windows")]
@@ -114,12 +115,21 @@ impl RuntimeManager {
         )
     }
 
+    #[cfg(test)]
     pub fn new_for_embedding_app_data_dir(app_data_dir: &Path) -> AppResult<Self> {
         Self::new_owned(
             app_data_dir,
             EMBEDDING_RUNTIME_OWNER_RECORD_FILE,
             EMBEDDING_RUNTIME_LOG_LABEL,
         )
+    }
+
+    /// Reaps any orphaned embedding `llama-server` left over by an older Glee
+    /// release that ran embeddings in a separate child process.
+    pub fn cleanup_legacy_embedding_owner(app_data_dir: &Path) {
+        cleanup_stale_owned_runtime_process(
+            &app_data_dir.join(EMBEDDING_RUNTIME_OWNER_RECORD_FILE),
+        );
     }
 
     fn new_owned(

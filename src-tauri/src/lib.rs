@@ -1,3 +1,4 @@
+mod bert_embedder;
 mod character_card;
 #[path = "db/mod.rs"]
 mod db;
@@ -1656,12 +1657,8 @@ async fn start_runtime<R: tauri::Runtime>(
 
     let hw_profile = detect_host_hardware();
     let launch_args = |plan: &RuntimeLaunchPlan| {
-        let mut args = chat_server_args_for_host(
-            warmup_enabled,
-            plan.backend,
-            hw_profile,
-            &explicit_args,
-        );
+        let mut args =
+            chat_server_args_for_host(warmup_enabled, plan.backend, hw_profile, &explicit_args);
         args.extend(plan.offload_args.iter().cloned());
         args.extend(explicit_args.iter().cloned());
         args

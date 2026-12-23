@@ -34,6 +34,7 @@
     "verify:version": "node scripts/verify-release-version.mjs",
     "resources:check": "node scripts/resources.mjs check",
     "updates:check": "node scripts/update-source.mjs check",
+    "budgets:check": "node scripts/check-budgets.mjs",
     "resources:smoke": "node scripts/resources.mjs smoke",
     "eval:model": "node scripts/resources.mjs smoke --eval"
   },

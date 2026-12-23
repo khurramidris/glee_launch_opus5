@@ -360,8 +360,7 @@ mod tests {
 
     #[test]
     fn atomic_replace_file_swaps_existing_destination() {
-        let dir =
-            std::env::temp_dir().join(format!("glee-download-replace-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("glee-download-replace-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("new.part");
         let dest = dir.join("target.bin");
@@ -377,10 +376,8 @@ mod tests {
     #[test]
     fn cancellable_sleep_exits_early_when_cancelled() {
         let flag = AtomicBool::new(true);
-        let result = tauri::async_runtime::block_on(cancellable_sleep(
-            &flag,
-            Duration::from_secs(10),
-        ));
+        let result =
+            tauri::async_runtime::block_on(cancellable_sleep(&flag, Duration::from_secs(10)));
         assert!(result.is_err());
     }
 }

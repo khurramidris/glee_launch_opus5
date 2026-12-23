@@ -100,13 +100,13 @@ pub fn detect_host_hardware() -> HostHardwareProfile {
     let logical_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let physical_cores = system.physical_core_count().unwrap_or_else(|| {
-        if logical_cores >= 2 {
+    let physical_cores = system
+        .physical_core_count()
+        .unwrap_or(if logical_cores >= 2 {
             logical_cores / 2
         } else {
             1
-        }
-    });
+        });
     HostHardwareProfile {
         physical_cores,
         logical_cores,
@@ -471,10 +471,7 @@ pub fn choose_device(
             let class = classify_gpu(&device.name);
             let class_ok = match mode {
                 RuntimePerformanceMode::Gpu => class != GpuClass::Software,
-                _ => {
-                    class == GpuClass::Dedicated
-                        || is_auto_capable_integrated_gpu(&device.name)
-                }
+                _ => class == GpuClass::Dedicated || is_auto_capable_integrated_gpu(&device.name),
             };
             class_ok && device.total_vram_mb.unwrap_or(0) >= minimum
         })
@@ -950,7 +947,9 @@ mod tests {
         assert!(is_auto_capable_integrated_gpu("AMD Radeon 890M Graphics"));
         assert!(is_auto_capable_integrated_gpu("Intel(R) Arc(TM) Graphics"));
         assert!(is_auto_capable_integrated_gpu(&capable_intel_igpu.name));
-        assert!(!is_auto_capable_integrated_gpu("llvmpipe (LLVM 17.0.6, 256 bits)"));
+        assert!(!is_auto_capable_integrated_gpu(
+            "llvmpipe (LLVM 17.0.6, 256 bits)"
+        ));
 
         assert!(choose_device(
             std::slice::from_ref(&legacy_integrated),
@@ -962,7 +961,11 @@ mod tests {
             RuntimePerformanceMode::Auto
         )
         .is_err());
-        assert!(choose_device(std::slice::from_ref(&tiny_igpu), RuntimePerformanceMode::Auto).is_err());
+        assert!(choose_device(
+            std::slice::from_ref(&tiny_igpu),
+            RuntimePerformanceMode::Auto
+        )
+        .is_err());
         assert!(choose_device(std::slice::from_ref(&small), RuntimePerformanceMode::Auto).is_err());
 
         assert_eq!(

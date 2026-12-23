@@ -200,7 +200,15 @@ mod tests {
         for good in ["4", " 4.", "**4**", "Four", "2 + 2 = 4", "The answer is 4."] {
             assert!(answer_looks_right(good), "{good:?} should pass");
         }
-        for bad in ["", "/some text/", "/symbolic/", "44", "5", "<think>", "<|thought|>"] {
+        for bad in [
+            "",
+            "/some text/",
+            "/symbolic/",
+            "44",
+            "5",
+            "<think>",
+            "<|thought|>",
+        ] {
             assert!(!answer_looks_right(bad), "{bad:?} should fail");
         }
     }

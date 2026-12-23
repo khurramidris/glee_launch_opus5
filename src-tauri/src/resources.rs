@@ -35,8 +35,8 @@ use uuid::Uuid;
 pub(crate) use crate::download::replace_file;
 use crate::{
     download::{
-        cancellable_sleep, download_part_attempt, hash_file_sync as hash_file, hex,
-        normalize_sha256, DownloadFailure, ResumableDownloadSpec,
+        cancellable_sleep, download_part_attempt, hash_file_sync as hash_file, normalize_sha256,
+        DownloadFailure, ResumableDownloadSpec,
     },
     errors::{AppError, AppResult},
     types::{
@@ -1681,7 +1681,7 @@ mod tests {
     }
 
     fn sha_of(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
+        crate::download::hex(&Sha256::digest(bytes))
     }
 
     struct RecordingSink(Mutex<Vec<ProvisioningProgress>>);

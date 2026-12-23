@@ -7,34 +7,29 @@ use std::{
     },
 };
 
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
+use crate::bert_embedder::BertEmbedder;
 use crate::errors::{AppError, AppResult};
 use crate::resources::Resources;
-use crate::runtime_manager::{RuntimeManager, RuntimeStartRequest};
-use crate::runtime_selection::{base_runtime, cpu_offload_args};
-use crate::types::RuntimePhase;
+use crate::runtime_manager::RuntimeManager;
 
-const EMBEDDING_THREADS: &str = "2";
 const EMBEDDING_MAX_CHARS_PER_CHUNK: usize = 700;
 
 #[derive(Clone)]
 pub struct EmbeddingServiceConfig {
     pub model_id: String,
     pub model_path: PathBuf,
-    /// Supplies the llama.cpp runtime once first-run setup has installed it.
+    /// Retained for compatibility with startup wiring; embeddings run in-process.
+    #[allow(dead_code)]
     pub resources: Resources,
 }
 
 #[derive(Clone)]
 pub struct EmbeddingService {
-    runtime_manager: RuntimeManager,
-    client: Client,
+    embedder: Arc<tokio::sync::Mutex<Option<Arc<BertEmbedder>>>>,
     model_id: String,
     model_path: PathBuf,
-    resources: Resources,
     work: Arc<EmbeddingWork>,
 }
 
@@ -112,22 +107,6 @@ pub(crate) fn normalize_embedding(mut vector: Vec<f32>) -> AppResult<Vec<f32>> {
         *value = (f64::from(*value) / norm) as f32;
     }
     Ok(vector)
-}
-
-#[derive(Debug, Serialize)]
-struct EmbeddingRequestPayload<'a> {
-    model: &'a str,
-    input: &'a str,
-}
-
-#[derive(Debug, Deserialize)]
-struct EmbeddingResponse {
-    data: Vec<EmbeddingData>,
-}
-
-#[derive(Debug, Deserialize)]
-struct EmbeddingData {
-    embedding: Vec<f32>,
 }
 
 fn split_text_for_embedding(text: &str, max_chars: usize) -> Vec<String> {
@@ -273,17 +252,12 @@ fn average_embeddings(vectors: Vec<Vec<f32>>) -> AppResult<Vec<f32>> {
 
 impl EmbeddingService {
     pub fn new(config: EmbeddingServiceConfig, app_data_dir: &Path) -> AppResult<Self> {
-        let runtime_manager = RuntimeManager::new_for_embedding_app_data_dir(app_data_dir)?;
-        let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        RuntimeManager::cleanup_legacy_embedding_owner(app_data_dir);
 
         Ok(Self {
-            runtime_manager,
-            client,
+            embedder: Arc::new(tokio::sync::Mutex::new(None)),
             model_id: config.model_id,
             model_path: config.model_path,
-            resources: config.resources,
             work: Arc::new(EmbeddingWork::default()),
         })
     }
@@ -308,52 +282,40 @@ impl EmbeddingService {
         self.work.backfill.clone().lock_owned().await
     }
 
-    /// Starts (or reuses) the embedding server and returns its endpoint and key.
-    pub async fn ensure_runtime_endpoint<R: tauri::Runtime>(
-        &self,
-        app_handle: &AppHandle<R>,
-    ) -> AppResult<(String, String)> {
-        let installed = self.resources.installed_runtimes();
-        let runtime = base_runtime(&installed)?;
-        let mut extra_args = vec![
-            "--embeddings".to_string(),
-            "--pooling".to_string(),
-            "cls".to_string(),
-            "--parallel".to_string(),
-            "1".to_string(),
-            "-t".to_string(),
-            EMBEDDING_THREADS.to_string(),
-        ];
-        extra_args.extend(cpu_offload_args(runtime.asset.backend));
-        let status = self
-            .runtime_manager
-            .start(
-                app_handle,
-                RuntimeStartRequest {
-                    model_id: self.model_id.clone(),
-                    model_path: self.model_path.clone(),
-                    binary_path: runtime.entrypoint.clone(),
-                    extra_args,
-                    selection: None,
-                },
-            )
-            .await?;
-
-        if status.state != RuntimePhase::Ready {
-            return Err(AppError::Runtime(
-                "embedding runtime did not enter ready state".to_string(),
-            ));
+    async fn ensure_embedder(&self) -> AppResult<Arc<BertEmbedder>> {
+        self.check_running()?;
+        let mut guard = self.embedder.lock().await;
+        self.check_running()?;
+        if let Some(embedder) = guard.as_ref() {
+            return Ok(embedder.clone());
         }
+        if !self.model_path.is_file() {
+            return Err(AppError::Runtime(format!(
+                "embedding model was not found at {}",
+                self.model_path.display()
+            )));
+        }
+        let path = self.model_path.clone();
+        let loaded = tokio::task::spawn_blocking(move || BertEmbedder::load(&path))
+            .await
+            .map_err(|error| AppError::TaskJoin(error.to_string()))??;
+        let arc = Arc::new(loaded);
+        self.check_running()?;
+        *guard = Some(arc.clone());
+        Ok(arc)
+    }
 
-        let endpoint = status.endpoint.ok_or_else(|| {
-            AppError::Runtime("embedding runtime endpoint was not provided".to_string())
-        })?;
-        Ok((endpoint, status.api_key.unwrap_or_default()))
+    async fn embed_chunk_in_process(&self, input: &str) -> AppResult<Vec<f32>> {
+        let embedder = self.ensure_embedder().await?;
+        let text = input.to_string();
+        tokio::task::spawn_blocking(move || embedder.embed(&text))
+            .await
+            .map_err(|error| AppError::TaskJoin(error.to_string()))?
     }
 
     pub async fn embed_text<R: tauri::Runtime>(
         &self,
-        app_handle: &AppHandle<R>,
+        _app_handle: &AppHandle<R>,
         text: &str,
     ) -> AppResult<Vec<f32>> {
         let trimmed = text.trim();
@@ -366,18 +328,18 @@ impl EmbeddingService {
         let _pending = PendingQuery(&self.work.pending_queries);
         let _inference = self.work.inference.lock().await;
         self.check_running()?;
-        let (endpoint, api_key) = self.ensure_runtime_endpoint(app_handle).await?;
         let chunks = split_text_for_embedding(trimmed, EMBEDDING_MAX_CHARS_PER_CHUNK);
         let mut embeddings = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            embeddings.push(self.request_embedding(&endpoint, &api_key, &chunk).await?);
+            self.check_running()?;
+            embeddings.push(self.embed_chunk_in_process(&chunk).await?);
         }
         average_embeddings(embeddings)
     }
 
     pub async fn embed_chunks<R: tauri::Runtime>(
         &self,
-        app_handle: &AppHandle<R>,
+        _app_handle: &AppHandle<R>,
         text: &str,
     ) -> AppResult<Vec<EmbeddingChunk>> {
         let mut result = Vec::new();
@@ -392,10 +354,7 @@ impl EmbeddingService {
                     continue;
                 }
                 self.check_running()?;
-                let (endpoint, api_key) = self.ensure_runtime_endpoint(app_handle).await?;
-                let vector = self
-                    .request_embedding(&endpoint, &api_key, &content)
-                    .await?;
+                let vector = self.embed_chunk_in_process(&content).await?;
                 result.push(EmbeddingChunk { content, vector });
                 break;
             }
@@ -414,59 +373,10 @@ impl EmbeddingService {
 
     pub async fn stop(&self) -> AppResult<()> {
         self.work.stopped.store(true, Ordering::SeqCst);
-        // Cancel runtime startup/in-flight HTTP before waiting for the inference slot.
-        // A start racing with the first stop is cancelled on the next iteration.
-        loop {
-            self.runtime_manager.stop().await?;
-            if self.work.inference.try_lock().is_ok() {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }
-
-    async fn request_embedding(
-        &self,
-        endpoint: &str,
-        api_key: &str,
-        input: &str,
-    ) -> AppResult<Vec<f32>> {
-        let url = format!("{}/v1/embeddings", endpoint.trim_end_matches('/'));
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(api_key)
-            .json(&EmbeddingRequestPayload {
-                model: self.model_id.as_str(),
-                input,
-            })
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(AppError::Runtime(format!(
-                "embedding request failed ({status}): {}",
-                body.chars().take(240).collect::<String>()
-            )));
-        }
-
-        let payload: EmbeddingResponse = response.json().await?;
-        let embedding = payload
-            .data
-            .into_iter()
-            .next()
-            .map(|entry| entry.embedding)
-            .unwrap_or_default();
-
-        if embedding.is_empty() {
-            return Err(AppError::Runtime(
-                "embedding response did not include vector data".to_string(),
-            ));
-        }
-
-        normalize_embedding(embedding)
+        // Drop the in-memory weights once any active inference finishes.
+        let _inference = self.work.inference.lock().await;
+        *self.embedder.lock().await = None;
+        Ok(())
     }
 }
 
