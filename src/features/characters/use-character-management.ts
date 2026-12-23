@@ -1,14 +1,11 @@
 import { useCallback } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { useShallow } from "zustand/react/shallow";
 import * as api from "../../api/tauri";
 import type { Character } from "../../types";
 import { useAppStore, useCharacterStore } from "../../stores";
-import { normalizeError } from "../app/app-domain";
+import { fileBaseName, normalizeError } from "../app/app-domain";
 import { clearCharacterPortraitCache } from "./use-character-portrait";
-
-function fileBaseName(path: string): string {
-  return path.split(/[/\\]/).pop() || path;
-}
 
 export const CHARACTER_CARD_IMPORT_EXTENSIONS = ["png", "json"] as const;
 export const CHARACTER_CARD_EXPORT_EXTENSIONS = ["json", "png"] as const;
@@ -27,7 +24,7 @@ export function canExportCharacterCardAsPng(character: Character | null | undefi
 }
 
 export function useCharacterManagement() {
-  const { setNotice } = useAppStore();
+  const setNotice = useAppStore((state) => state.setNotice);
   const {
     activeCharacterId,
     characters,
@@ -37,7 +34,18 @@ export function useCharacterManagement() {
     importCard,
     setActiveCharacterId,
     setCharacters,
-  } = useCharacterStore();
+  } = useCharacterStore(
+    useShallow((state) => ({
+      activeCharacterId: state.activeCharacterId,
+      characters: state.characters,
+      draft: state.draft,
+      importingCard: state.importingCard,
+      saveCharacter: state.saveCharacter,
+      importCard: state.importCard,
+      setActiveCharacterId: state.setActiveCharacterId,
+      setCharacters: state.setCharacters,
+    })),
+  );
 
   const saveCurrentCharacter = useCallback(async () => {
     const name = draft.name.trim();

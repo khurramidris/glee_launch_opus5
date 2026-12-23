@@ -229,6 +229,8 @@ export interface RuntimeSelectionInfo {
   fallbackReason?: string;
   detectedGpus: DetectedGpuDevice[];
   backendLogSummary?: string;
+  kvCacheType?: string;
+  cpuThreads?: number;
 }
 
 export interface RuntimeLaunchSettings {
@@ -372,12 +374,48 @@ export interface ChatCompletionDelta {
   content: string;
   finishReason?: string | null;
   usage?: LlamaTokenUsage;
+  timings?: LlamaCompletionTimings;
 }
 
 export interface LlamaTokenUsage {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+}
+
+export interface LlamaRawTimings {
+  cache_n?: number;
+  prompt_n?: number;
+  prompt_ms?: number;
+  prompt_per_second?: number;
+  predicted_n?: number;
+  predicted_ms?: number;
+  predicted_per_second?: number;
+}
+
+export interface LlamaCompletionTimings {
+  cacheTokens?: number;
+  promptTokens?: number;
+  promptMs?: number;
+  promptPerSecond?: number;
+  predictedTokens?: number;
+  predictedMs?: number;
+  predictedPerSecond?: number;
+}
+
+export interface TurnTelemetryRecord {
+  chatId: string;
+  recordedAt: string;
+  model: string;
+  ttftMs?: number;
+  totalMs: number;
+  promptTokens?: number;
+  cacheTokens?: number;
+  cacheHitRatio?: number;
+  predictedTokens?: number;
+  tokensPerSecond?: number;
+  promptPerSecond?: number;
+  repairCount: number;
 }
 
 export interface AppendMessagePayload {
@@ -590,6 +628,7 @@ export interface LlamaChatCompletionChunk {
     completion_tokens?: number;
     total_tokens?: number;
   };
+  timings?: LlamaRawTimings;
 }
 
 export interface LlamaChatRequest {
@@ -626,6 +665,7 @@ export interface LlamaChatCompletionResponse {
     completion_tokens?: number;
     total_tokens?: number;
   };
+  timings?: LlamaRawTimings;
 }
 
 export type MemoryScope = "user" | "character" | "chat";

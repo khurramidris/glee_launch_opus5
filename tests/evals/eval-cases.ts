@@ -7,7 +7,7 @@ import type {
 
 const timestamp = "2000-01-01T00:00:00.000Z";
 
-export const evalModel = "ternary-bonsai-2-4b-pq2_0";
+export const evalModel = "gemma-4-e2b-it-qat-ud-q4_k_xl";
 
 export const defaultUserProfile: UserProfile = {
   name: "Sam",

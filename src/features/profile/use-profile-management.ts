@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   getChatRelationshipState,
   upsertChatRelationshipState,
@@ -9,8 +10,13 @@ import { parseTraitCsv } from "../../stores/profile-store";
 import { normalizeError } from "../app/app-domain";
 
 export function useProfileManagement() {
-  const { setNotice } = useAppStore();
-  const { activeChatId, chats } = useChatStore();
+  const setNotice = useAppStore((state) => state.setNotice);
+  const { activeChatId, chats } = useChatStore(
+    useShallow((state) => ({
+      activeChatId: state.activeChatId,
+      chats: state.chats,
+    })),
+  );
   const {
     userProfile,
     userProfileDraft,
@@ -27,7 +33,25 @@ export function useProfileManagement() {
     hydrateUserProfile,
     hydrateRelationshipState,
     startRelationshipDraft,
-  } = useProfileStore();
+  } = useProfileStore(
+    useShallow((state) => ({
+      userProfile: state.userProfile,
+      userProfileDraft: state.userProfileDraft,
+      relationshipDraft: state.relationshipDraft,
+      relationshipStateByChat: state.relationshipStateByChat,
+      loadingRelationship: state.loadingRelationship,
+      savingUserProfile: state.savingUserProfile,
+      savingRelationship: state.savingRelationship,
+      setUserProfileDraft: state.setUserProfileDraft,
+      setRelationshipDraft: state.setRelationshipDraft,
+      setLoadingRelationship: state.setLoadingRelationship,
+      setSavingRelationship: state.setSavingRelationship,
+      setSavingUserProfile: state.setSavingUserProfile,
+      hydrateUserProfile: state.hydrateUserProfile,
+      hydrateRelationshipState: state.hydrateRelationshipState,
+      startRelationshipDraft: state.startRelationshipDraft,
+    })),
+  );
 
   useEffect(() => {
     if (!activeChatId) {

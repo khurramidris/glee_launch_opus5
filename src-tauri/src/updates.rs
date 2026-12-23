@@ -21,24 +21,27 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use reqwest::{header, redirect, Client, StatusCode, Url};
+use reqwest::{header, redirect, Client, Url};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::errors::{AppError, AppResult};
+use crate::{
+    download::{
+        cancellable_sleep, download_part_attempt, hash_file_hex_async as hash_file, is_sha256_hex,
+        replace_file, ResumableDownloadSpec,
+    },
+    errors::{AppError, AppResult},
+};
 
 const BUNDLED_SOURCE: &str = include_str!("../resources/update-source.json");
 const BUNDLED_RESOURCE_MANIFEST: &str = include_str!("../resources/manifest.json");
 const MANIFEST_URL_ENV: &str = "GLEE_UPDATE_MANIFEST_URL";
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 const PROGRESS_EVENT: &str = "update-download-progress";
-const PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_NOTES_CHARS: usize = 8000;
 const MAX_INSTALLER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -312,12 +315,6 @@ fn parse_version(value: &str) -> Option<Version> {
     Version::parse(value.trim().trim_start_matches('v')).ok()
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && !value.bytes().all(|byte| byte == b'0')
-}
-
 fn is_safe_file_name(value: &str, extension: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -581,30 +578,6 @@ fn downloads_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-async fn hash_file(path: &Path) -> std::io::Result<(Sha256, u64)> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    let mut total = 0_u64;
-    loop {
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok((hasher, total));
-        }
-        total += read as u64;
-        hasher.update(&buffer[..read]);
-    }
-}
-
-struct DownloadFailure {
-    message: String,
-    retryable: bool,
-}
-
 fn cancelled_error() -> AppError {
     AppError::Download("The update download was cancelled.".to_string())
 }
@@ -630,8 +603,8 @@ async fn download_asset(
         })
     };
 
-    if let Ok((hasher, size)) = hash_file(&destination).await {
-        if size == total && hex(&hasher.finalize()) == asset.sha256 {
+    if let Ok((digest, size)) = hash_file(&destination).await {
+        if size == total && digest == asset.sha256 {
             emit(total, "done");
             return Ok(destination);
         }
@@ -670,7 +643,13 @@ async fn download_asset(
                         failure.message
                     )));
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                if cancellable_sleep(cancel, Duration::from_millis(500))
+                    .await
+                    .is_err()
+                {
+                    emit(after, "cancelled");
+                    return Err(cancelled_error());
+                }
             }
         }
     };
@@ -683,10 +662,7 @@ async fn download_asset(
                 .to_string(),
         ));
     }
-    if tokio::fs::rename(&part, &destination).await.is_err() {
-        let _ = tokio::fs::remove_file(&destination).await;
-        tokio::fs::rename(&part, &destination).await?;
-    }
+    replace_file(&part, &destination)?;
     emit(total, "done");
     Ok(destination)
 }
@@ -697,144 +673,29 @@ async fn download_attempt(
     part: &Path,
     cancel: &AtomicBool,
     sink: &dyn UpdateProgressSink,
-) -> Result<String, DownloadFailure> {
-    let fatal = |message: &str| DownloadFailure {
-        message: message.to_string(),
-        retryable: false,
-    };
-    let retry = |message: String| DownloadFailure {
-        message,
-        retryable: true,
-    };
+) -> Result<String, crate::download::DownloadFailure> {
     let total = asset.size_bytes;
-    let mut offset = tokio::fs::metadata(part)
-        .await
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    if offset > total {
-        let _ = tokio::fs::remove_file(part).await;
-        offset = 0;
-    }
-    if offset == total {
-        // An earlier attempt got every byte but stopped before verifying.
-        let (hasher, _) = hash_file(part)
-            .await
-            .map_err(|error| retry(error.to_string()))?;
-        return Ok(hex(&hasher.finalize()));
-    }
-
-    let mut request = client.get(asset.url.clone());
-    if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
-    }
-    let mut response = request.send().await.map_err(|error| DownloadFailure {
-        message: if error.is_connect() {
-            "could not connect".to_string()
-        } else if error.is_timeout() {
-            "the connection timed out".to_string()
-        } else {
-            "the request failed".to_string()
+    download_part_attempt(
+        ResumableDownloadSpec {
+            client,
+            url: &asset.url,
+            part,
+            expected_size: total,
+            cancel,
+            early_eof_message: Some("the connection closed early".to_string()),
         },
-        retryable: !error.is_redirect(),
-    })?;
-    let status = response.status();
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        let _ = tokio::fs::remove_file(part).await;
-        return Err(retry("the server rejected the resume range".to_string()));
-    }
-    if !status.is_success() {
-        let message = format!("server returned HTTP {}", status.as_u16());
-        return Err(DownloadFailure {
-            retryable: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
-            message,
-        });
-    }
-    let resumed = offset > 0 && status == StatusCode::PARTIAL_CONTENT;
-    if resumed && !content_range_starts_at(response.headers(), offset) {
-        let _ = tokio::fs::remove_file(part).await;
-        return Err(retry("the server sent an invalid range".to_string()));
-    }
-    if !resumed {
-        offset = 0;
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length != total - offset)
-    {
-        return Err(fatal("the server reported an unexpected size"));
-    }
-
-    let mut hasher = Sha256::new();
-    if resumed {
-        hasher = hash_file(part)
-            .await
-            .map_err(|error| retry(error.to_string()))?
-            .0;
-    }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create(true).write(true);
-    if resumed {
-        options.append(true);
-    } else {
-        options.truncate(true);
-    }
-    let mut file = options
-        .open(part)
-        .await
-        .map_err(|error| fatal(&error.to_string()))?;
-
-    let mut received = offset;
-    let mut last_emit = Instant::now() - PROGRESS_EVENT_INTERVAL;
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        retry(if error.is_timeout() {
-            "the connection timed out".to_string()
-        } else {
-            "the connection was interrupted".to_string()
-        })
-    })? {
-        if cancel.load(Ordering::Acquire) {
-            let _ = file.flush().await;
-            return Err(fatal("cancelled"));
-        }
-        received += chunk.len() as u64;
-        if received > total {
-            drop(file);
-            let _ = tokio::fs::remove_file(part).await;
-            return Err(fatal("the download was larger than expected"));
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| fatal(&error.to_string()))?;
-        if last_emit.elapsed() >= PROGRESS_EVENT_INTERVAL || received == total {
-            last_emit = Instant::now();
+        |received, is_resume_start| {
+            if is_resume_start {
+                return;
+            }
             sink.emit(UpdateDownloadProgress {
                 downloaded_bytes: received,
                 total_bytes: total,
                 phase: "downloading",
             });
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|error| retry(error.to_string()))?;
-    file.sync_all()
-        .await
-        .map_err(|error| retry(error.to_string()))?;
-    if received != total {
-        return Err(retry("the connection closed early".to_string()));
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-fn content_range_starts_at(headers: &header::HeaderMap, offset: u64) -> bool {
-    headers
-        .get(header::CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes "))
-        .and_then(|value| value.split_once('-'))
-        .and_then(|(start, _)| start.trim().parse::<u64>().ok())
-        == Some(offset)
+        },
+    )
+    .await
 }
 
 // --------------------------------------------------------------- install
@@ -882,10 +743,10 @@ fn open_installer(path: &Path) -> AppResult<()> {
 }
 
 async fn verify_installer_integrity(installer: &VerifiedInstaller) -> AppResult<()> {
-    let (hasher, size) = hash_file(&installer.path).await.map_err(|error| {
+    let (digest, size) = hash_file(&installer.path).await.map_err(|error| {
         AppError::Download(format!("Could not verify the downloaded update: {error}"))
     })?;
-    if size != installer.size_bytes || hex(&hasher.finalize()) != installer.sha256 {
+    if size != installer.size_bytes || digest != installer.sha256 {
         let _ = tokio::fs::remove_file(&installer.path).await;
         return Err(AppError::Download(
             "The downloaded update failed its integrity check before install. Download it again."
@@ -1064,6 +925,7 @@ pub async fn set_update_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -1093,7 +955,7 @@ mod tests {
     }
 
     fn sha_of(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
+        crate::download::hex(&Sha256::digest(bytes))
     }
 
     /// Minimal HTTP/1.1 server with Range support. `/redirect` answers with a

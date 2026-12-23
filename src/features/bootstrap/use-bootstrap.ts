@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { listen } from "@tauri-apps/api/event";
 import {
   cancelFirstRunProvisioning,
@@ -166,9 +167,24 @@ function friendlySetupError(error: unknown): string {
 }
 
 export function useBootstrap(): void {
-  const { setBooting, setNotice } = useAppStore();
-  const { setModels, setRuntime } = useModelStore();
-  const { setCharacters, setActiveCharacterId } = useCharacterStore();
+  const { setBooting, setNotice } = useAppStore(
+    useShallow((state) => ({
+      setBooting: state.setBooting,
+      setNotice: state.setNotice,
+    })),
+  );
+  const { setModels, setRuntime } = useModelStore(
+    useShallow((state) => ({
+      setModels: state.setModels,
+      setRuntime: state.setRuntime,
+    })),
+  );
+  const { setCharacters, setActiveCharacterId } = useCharacterStore(
+    useShallow((state) => ({
+      setCharacters: state.setCharacters,
+      setActiveCharacterId: state.setActiveCharacterId,
+    })),
+  );
   const {
     activeChatId,
     setChats,
@@ -177,11 +193,28 @@ export function useBootstrap(): void {
     setParticipantsByChat,
     setEditingMessageId,
     setEditingMessageDraft,
-  } = useChatStore();
-  const { setActiveContextHits, setActiveMemoryHits } = useContextStore();
-  const { setGenerationPresets } = usePresetStore();
-  const { hydrateUserProfile } = useProfileStore();
-  const { hydrateFromLaunchSettings } = useRuntimeSettingsStore();
+  } = useChatStore(
+    useShallow((state) => ({
+      activeChatId: state.activeChatId,
+      setChats: state.setChats,
+      setActiveChatId: state.setActiveChatId,
+      setMessagesByChat: state.setMessagesByChat,
+      setParticipantsByChat: state.setParticipantsByChat,
+      setEditingMessageId: state.setEditingMessageId,
+      setEditingMessageDraft: state.setEditingMessageDraft,
+    })),
+  );
+  const { setActiveContextHits, setActiveMemoryHits } = useContextStore(
+    useShallow((state) => ({
+      setActiveContextHits: state.setActiveContextHits,
+      setActiveMemoryHits: state.setActiveMemoryHits,
+    })),
+  );
+  const setGenerationPresets = usePresetStore((state) => state.setGenerationPresets);
+  const hydrateUserProfile = useProfileStore((state) => state.hydrateUserProfile);
+  const hydrateFromLaunchSettings = useRuntimeSettingsStore(
+    (state) => state.hydrateFromLaunchSettings,
+  );
 
   useEffect(() => {
     let cancelled = false;

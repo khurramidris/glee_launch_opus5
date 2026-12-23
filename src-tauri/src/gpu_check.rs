@@ -20,6 +20,7 @@ use crate::types::{RuntimeSelectionInfo, RuntimeStatusResponse};
 /// Generous enough for first-run shader compilation on slow GPUs.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 const CHECK_QUESTION: &str = "What is 2 + 2? Reply with only the number.";
+const MIN_GPU_TOKENS_PER_SECOND: f64 = 2.0;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CheckRecords {
@@ -93,8 +94,13 @@ pub fn check_key(model_id: &str, selection: &RuntimeSelectionInfo) -> String {
     )
 }
 
-/// Asks the running server a trivial question and checks the answer.
+/// Asks the running server a trivial question and checks the answer and speed.
 pub async fn verify(status: &RuntimeStatusResponse) -> Result<(), String> {
+    if let Some(selection) = status.selection.as_ref() {
+        if selection.backend.is_gpu() && selection.actual_gpu_layers == Some(0) {
+            return Err("GPU backend offloaded 0 layers".to_string());
+        }
+    }
     let endpoint = status
         .endpoint
         .as_deref()
@@ -125,15 +131,29 @@ pub async fn verify(status: &RuntimeStatusResponse) -> Result<(), String> {
         .json::<serde_json::Value>()
         .await
         .map_err(|error| error.to_string())?;
+    verify_response_payload(&body)
+}
+
+/// Validates both reply correctness and decode throughput from `/v1/chat/completions`.
+pub fn verify_response_payload(body: &serde_json::Value) -> Result<(), String> {
     let answer = body
         .pointer("/choices/0/message/content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    if answer_looks_right(answer) {
-        Ok(())
-    } else {
-        Err(format!("unexpected answer {:?}", truncate(answer, 60)))
+    if !answer_looks_right(answer) {
+        return Err(format!("unexpected answer {:?}", truncate(answer, 60)));
     }
+    if let Some(tps) = body
+        .pointer("/timings/predicted_per_second")
+        .and_then(|value| value.as_f64())
+    {
+        if tps.is_finite() && tps < MIN_GPU_TOKENS_PER_SECOND {
+            return Err(format!(
+                "GPU output was too slow ({tps:.1} tok/s), likely falling back to CPU"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// True when the reply to [`CHECK_QUESTION`] says four.
@@ -180,9 +200,43 @@ mod tests {
         for good in ["4", " 4.", "**4**", "Four", "2 + 2 = 4", "The answer is 4."] {
             assert!(answer_looks_right(good), "{good:?} should pass");
         }
-        for bad in ["", "/some text/", "/symbolic/", "44", "5", "<think>"] {
+        for bad in ["", "/some text/", "/symbolic/", "44", "5", "<think>", "<|thought|>"] {
             assert!(!answer_looks_right(bad), "{bad:?} should fail");
         }
+    }
+
+    #[test]
+    fn verifies_answer_and_gpu_throughput_from_payload() {
+        assert!(verify_response_payload(&json!({
+            "choices": [{ "message": { "content": "4" } }],
+            "timings": { "predicted_per_second": 25.0 }
+        }))
+        .is_ok());
+
+        assert!(verify_response_payload(&json!({
+            "choices": [{ "message": { "content": "4" } }]
+        }))
+        .is_ok());
+
+        let slow = verify_response_payload(&json!({
+            "choices": [{ "message": { "content": "4" } }],
+            "timings": { "predicted_per_second": 1.2 }
+        }))
+        .unwrap_err();
+        assert!(slow.contains("too slow"), "{slow}");
+        assert!(slow.contains("1.2 tok/s"), "{slow}");
+
+        assert!(verify_response_payload(&json!({
+            "choices": [{ "message": { "content": "<|thought|>" } }],
+            "timings": { "predicted_per_second": 40.0 }
+        }))
+        .is_err());
+
+        assert!(verify_response_payload(&json!({
+            "choices": [{ "message": { "content": "5" } }],
+            "timings": { "predicted_per_second": 40.0 }
+        }))
+        .is_err());
     }
 
     #[test]
@@ -209,6 +263,8 @@ mod tests {
                 supported_backends: vec![RuntimeBackend::Metal],
             }],
             backend_log_summary: None,
+            kv_cache_type: None,
+            cpu_threads: None,
         };
         let key = check_key("model-a", &selection);
         assert_eq!(store.get(&key), None);

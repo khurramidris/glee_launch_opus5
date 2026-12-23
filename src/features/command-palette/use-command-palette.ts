@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../stores";
 import { type CommandAction, normalizeError } from "../app/app-domain";
 
@@ -9,7 +10,15 @@ export function useCommandPalette(commandActions: CommandAction[]) {
     setCommandPaletteOpen,
     setCommandFilter,
     setNotice,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((state) => ({
+      commandPaletteOpen: state.commandPaletteOpen,
+      commandFilter: state.commandFilter,
+      setCommandPaletteOpen: state.setCommandPaletteOpen,
+      setCommandFilter: state.setCommandFilter,
+      setNotice: state.setNotice,
+    })),
+  );
   const commandInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredCommands = useMemo(() => {

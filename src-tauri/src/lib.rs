@@ -1,6 +1,7 @@
 mod character_card;
 #[path = "db/mod.rs"]
 mod db;
+mod download;
 mod embedding_service;
 mod errors;
 mod gpu_check;
@@ -36,7 +37,10 @@ use errors::{AppError, AppResult};
 use gpu_check::GpuCheckStore;
 use resources::{AppProgressSink, ModelRole, Resources};
 use runtime_manager::{RuntimeManager, RuntimeStartRequest};
-use runtime_selection::{chat_server_args, cpu_fallback_plan, plan_chat_launch, RuntimeLaunchPlan};
+use runtime_selection::{
+    chat_server_args_for_host, cpu_fallback_plan, detect_host_hardware, optimal_cpu_threads,
+    plan_chat_launch, runtime_kv_label, select_kv_cache_types, RuntimeLaunchPlan,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sysinfo::Disks;
@@ -395,10 +399,7 @@ async fn download_model<R: tauri::Runtime>(
         )));
     }
 
-    if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-        tokio::fs::remove_file(&target_path).await?;
-    }
-    tokio::fs::rename(&temp_path, &target_path).await?;
+    download::replace_file(&temp_path, &target_path)?;
     emit_model_download_progress(
         &app_handle,
         "ready",
@@ -1653,11 +1654,26 @@ async fn start_runtime<R: tauri::Runtime>(
     .await?;
     let model_path = PathBuf::from(&model.source_path);
 
-    let launch_args = |offload_args: &[String]| {
-        let mut args = chat_server_args(warmup_enabled);
-        args.extend(offload_args.iter().cloned());
+    let hw_profile = detect_host_hardware();
+    let launch_args = |plan: &RuntimeLaunchPlan| {
+        let mut args = chat_server_args_for_host(
+            warmup_enabled,
+            plan.backend,
+            hw_profile,
+            &explicit_args,
+        );
+        args.extend(plan.offload_args.iter().cloned());
         args.extend(explicit_args.iter().cloned());
         args
+    };
+    let with_selection_tuning = |plan: &RuntimeLaunchPlan| {
+        let mut selection = plan.selection.clone();
+        let (kv_k, kv_v) = select_kv_cache_types(hw_profile, plan.backend);
+        selection.kv_cache_type = Some(runtime_kv_label(kv_k, kv_v));
+        if !plan.backend.is_gpu() {
+            selection.cpu_threads = Some(optimal_cpu_threads(hw_profile).0);
+        }
+        selection
     };
     let launch = |plan: &RuntimeLaunchPlan| {
         state.runtime_manager.start(
@@ -1666,8 +1682,8 @@ async fn start_runtime<R: tauri::Runtime>(
                 model_id: model.id.clone(),
                 model_path: model_path.clone(),
                 binary_path: plan.binary_path.clone(),
-                extra_args: launch_args(&plan.offload_args),
-                selection: Some(plan.selection.clone()),
+                extra_args: launch_args(plan),
+                selection: Some(with_selection_tuning(plan)),
             },
         )
     };
@@ -3467,19 +3483,7 @@ fn infer_model_name(path: &Path) -> String {
 }
 
 fn hash_file_sha256(path: &Path) -> AppResult<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 8192];
-
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..bytes_read]);
-    }
-
-    Ok(format!("{:x}", hasher.finalize()))
+    download::hash_file_sync(path).map_err(AppError::from)
 }
 
 fn normalize_tags_json_input(
@@ -3810,6 +3814,10 @@ fn validate_runtime_extra_args(args: &[String]) -> AppResult<()> {
         "--numa",
         "--prio",
         "--poll",
+        "--spec-type",
+        "--spec-ngram-simple-size-n",
+        "--spec-ngram-simple-size-m",
+        "--spec-ngram-simple-min-hits",
     ];
     const OPTIONAL_VALUE_FLAGS: &[&str] = &["-fa", "--flash-attn"];
     const BOOL_FLAGS: &[&str] = &[
@@ -4308,6 +4316,10 @@ mod tests {
             "--threads".to_string(),
             "4".to_string(),
             "--flash-attn".to_string(),
+            "--spec-type".to_string(),
+            "ngram-simple".to_string(),
+            "--spec-ngram-simple-size-n".to_string(),
+            "4".to_string(),
         ])
         .expect("non-managed tuning arguments should remain available");
     }

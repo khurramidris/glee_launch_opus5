@@ -18,6 +18,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::{
     errors::{AppError, AppResult},
@@ -81,9 +82,153 @@ pub struct RuntimeLaunchPlan {
     pub selection: RuntimeSelectionInfo,
 }
 
-/// Arguments every chat launch uses. Sampling defaults follow the model
-/// author's non-thinking profile for Ternary Bonsai 2; requests may override
-/// temperature, top-p, max tokens, and repeat penalty per preset.
+/// Host CPU and memory profile used to tune `llama-server` threads and KV precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostHardwareProfile {
+    pub physical_cores: usize,
+    pub logical_cores: usize,
+    pub total_memory_mib: u64,
+    pub available_memory_mib: u64,
+}
+
+/// Inspects host CPU core counts and physical/available memory.
+pub fn detect_host_hardware() -> HostHardwareProfile {
+    let mut system = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    );
+    system.refresh_memory();
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let physical_cores = system.physical_core_count().unwrap_or_else(|| {
+        if logical_cores >= 2 {
+            logical_cores / 2
+        } else {
+            1
+        }
+    });
+    HostHardwareProfile {
+        physical_cores,
+        logical_cores,
+        total_memory_mib: system.total_memory() / (1024 * 1024),
+        available_memory_mib: system.available_memory() / (1024 * 1024),
+    }
+}
+
+/// Picks `(decode_threads, batch_threads)`: physical cores avoid SMT contention
+/// on bandwidth-bound token decode, while logical threads speed up prefill.
+pub fn optimal_cpu_threads(hw: HostHardwareProfile) -> (usize, usize) {
+    let fallback_physical = if hw.logical_cores >= 2 {
+        hw.logical_cores / 2
+    } else {
+        1
+    };
+    let decode_threads = hw.physical_cores.max(fallback_physical).clamp(1, 16);
+    let batch_threads = hw
+        .logical_cores
+        .max(decode_threads)
+        .clamp(decode_threads, 16);
+    (decode_threads, batch_threads)
+}
+
+/// Picks `(cache_type_k, cache_type_v)`. On CPU hosts with <= 12 GiB total RAM
+/// or <= 4 GiB available RAM, uses K8V4 (`q8_0` K + `q4_0` V) to keep working
+/// set out of OS swap while preserving attention fidelity.
+pub fn select_kv_cache_types(
+    hw: HostHardwareProfile,
+    backend: RuntimeBackend,
+) -> (&'static str, &'static str) {
+    if !backend.is_gpu()
+        && (hw.total_memory_mib <= 12 * 1024 || hw.available_memory_mib <= 4 * 1024)
+    {
+        ("q8_0", "q4_0")
+    } else {
+        ("q8_0", "q8_0")
+    }
+}
+
+pub fn runtime_kv_label(cache_type_k: &str, cache_type_v: &str) -> String {
+    if cache_type_k == "q8_0" && cache_type_v == "q4_0" {
+        "k8v4".to_string()
+    } else if cache_type_k == cache_type_v {
+        cache_type_k.to_string()
+    } else {
+        format!("{cache_type_k}/{cache_type_v}")
+    }
+}
+
+/// Zero-overhead n-gram copy speculation flags supported by `llama-server`.
+#[allow(dead_code)]
+pub fn ngram_spec_args() -> Vec<String> {
+    [
+        "--spec-type",
+        "ngram-simple",
+        "--spec-ngram-simple-size-n",
+        "4",
+        "--spec-ngram-simple-size-m",
+        "6",
+        "--spec-ngram-simple-min-hits",
+        "1",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn has_explicit_flag(explicit_args: &[String], flags: &[&str]) -> bool {
+    explicit_args.iter().any(|arg| {
+        let trimmed = arg.trim();
+        let name = trimmed
+            .split_once('=')
+            .map_or(trimmed, |(flag, _)| flag)
+            .to_ascii_lowercase();
+        flags.contains(&name.as_str())
+    })
+}
+
+/// Builds host-tuned `llama-server` arguments from `chat_server_args`,
+/// preserving any explicit user overrides for KV types or thread counts.
+pub fn chat_server_args_for_host(
+    warmup_enabled: bool,
+    backend: RuntimeBackend,
+    hw: HostHardwareProfile,
+    explicit_args: &[String],
+) -> Vec<String> {
+    let mut args = chat_server_args(warmup_enabled);
+    let (kv_k, kv_v) = select_kv_cache_types(hw, backend);
+    let override_k = has_explicit_flag(explicit_args, &["-ctk", "--cache-type-k"]);
+    let override_v = has_explicit_flag(explicit_args, &["-ctv", "--cache-type-v"]);
+    let override_t = has_explicit_flag(explicit_args, &["-t", "--threads"]);
+    let override_tb = has_explicit_flag(explicit_args, &["-tb", "--threads-batch"]);
+
+    let mut idx = 0;
+    while idx + 1 < args.len() {
+        if args[idx] == "--cache-type-k" && !override_k {
+            args[idx + 1] = kv_k.to_string();
+        } else if args[idx] == "--cache-type-v" && !override_v {
+            args[idx + 1] = kv_v.to_string();
+        }
+        idx += 1;
+    }
+
+    if !backend.is_gpu() {
+        let (decode_threads, batch_threads) = optimal_cpu_threads(hw);
+        if !override_t {
+            args.push("-t".to_string());
+            args.push(decode_threads.to_string());
+        }
+        if !override_tb {
+            args.push("-tb".to_string());
+            args.push(batch_threads.to_string());
+        }
+    }
+    args
+}
+
+/// Arguments every chat launch uses. Sampling defaults follow Google's
+/// recommended non-thinking profile for Gemma 4 E2B, paired with Flash
+/// Attention and an 8-bit KV cache; requests may override temperature, top-p,
+/// max tokens, and repeat penalty per preset.
 pub fn chat_server_args(warmup_enabled: bool) -> Vec<String> {
     let mut args = [
         "--ctx-size",
@@ -91,19 +236,23 @@ pub fn chat_server_args(warmup_enabled: bool) -> Vec<String> {
         "--parallel",
         "1",
         "--jinja",
-        // Bonsai 2 is a thinking model; character replies should start immediately.
+        // Gemma 4 supports thinking mode; character replies should start immediately.
         "--reasoning",
         "off",
+        "--flash-attn",
+        "on",
+        "--cache-type-k",
+        "q8_0",
+        "--cache-type-v",
+        "q8_0",
         "--temp",
-        "0.7",
+        "1.0",
         "--top-p",
-        "0.8",
+        "0.95",
         "--top-k",
-        "20",
+        "64",
         "--min-p",
         "0",
-        "--presence-penalty",
-        "1.5",
         "--repeat-penalty",
         "1.0",
         "--cache-ram",
@@ -255,6 +404,8 @@ fn cpu_plan(
             fallback_reason,
             detected_gpus: Vec::new(),
             backend_log_summary: None,
+            kv_cache_type: None,
+            cpu_threads: None,
         },
     }
 }
@@ -295,6 +446,8 @@ fn gpu_plan(
             fallback_reason: None,
             detected_gpus,
             backend_log_summary: None,
+            kv_cache_type: None,
+            cpu_threads: None,
         },
     }
 }
@@ -318,12 +471,16 @@ pub fn choose_device(
             let class = classify_gpu(&device.name);
             let class_ok = match mode {
                 RuntimePerformanceMode::Gpu => class != GpuClass::Software,
-                _ => class == GpuClass::Dedicated,
+                _ => {
+                    class == GpuClass::Dedicated
+                        || is_auto_capable_integrated_gpu(&device.name)
+                }
             };
             class_ok && device.total_vram_mb.unwrap_or(0) >= minimum
         })
         .max_by_key(|device| {
             (
+                classify_gpu(&device.name) == GpuClass::Dedicated,
                 device.free_vram_mb.unwrap_or(0),
                 device.total_vram_mb.unwrap_or(0),
             )
@@ -338,11 +495,34 @@ pub fn choose_device(
             format!("{names} does not have at least {minimum} MiB of memory")
         } else {
             format!(
-                "{names} is integrated or has less than {} GB of memory, so Glee uses the CPU (choose GPU in Settings to override)",
+                "{names} is an unsupported integrated GPU or has less than {} GB of memory, so Glee uses the CPU (choose GPU in Settings to override)",
                 minimum / 1024
             )
         }
     })
+}
+
+/// Returns `true` for modern high-bandwidth integrated GPUs (AMD RDNA3/3.5+ and
+/// Intel Core Ultra Arc iGPUs) that benefit from Vulkan offload in Auto mode.
+pub fn is_auto_capable_integrated_gpu(description: &str) -> bool {
+    if classify_gpu(description) != GpuClass::Integrated {
+        return false;
+    }
+    let lower = description.to_ascii_lowercase();
+    if [
+        "radeon 780m",
+        "radeon 880m",
+        "radeon 890m",
+        "radeon 8040s",
+        "radeon 8050s",
+        "radeon 8060s",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    lower.contains("intel") && lower.contains("arc")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,27 +934,75 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_only_uses_dedicated_gpus_with_enough_memory() {
-        let integrated = device("Intel(R) Iris(R) Xe Graphics", 8192, 8192);
+    fn auto_mode_uses_dedicated_or_capable_integrated_gpus_with_enough_memory() {
+        let legacy_integrated = device("Intel(R) Iris(R) Xe Graphics", 8192, 8192);
+        let generic_radeon = device("AMD Radeon(TM) Graphics", 8192, 8192);
+        let capable_amd_igpu = device("AMD Radeon 780M Graphics", 8192, 8192);
+        let capable_intel_igpu = device("Intel(R) Arc(TM) 140V GPU", 8192, 8192);
+        let tiny_igpu = device("AMD Radeon 890M Graphics", 2048, 1900);
         let small = device("NVIDIA GeForce GT 1030", 2048, 1900);
         let good = device("NVIDIA GeForce RTX 3060", 12288, 11000);
+        let smaller_dedicated = device("NVIDIA GeForce RTX 3050", 4096, 3800);
+
+        assert!(!is_auto_capable_integrated_gpu(&legacy_integrated.name));
+        assert!(!is_auto_capable_integrated_gpu(&generic_radeon.name));
+        assert!(is_auto_capable_integrated_gpu(&capable_amd_igpu.name));
+        assert!(is_auto_capable_integrated_gpu("AMD Radeon 890M Graphics"));
+        assert!(is_auto_capable_integrated_gpu("Intel(R) Arc(TM) Graphics"));
+        assert!(is_auto_capable_integrated_gpu(&capable_intel_igpu.name));
+        assert!(!is_auto_capable_integrated_gpu("llvmpipe (LLVM 17.0.6, 256 bits)"));
+
         assert!(choose_device(
-            std::slice::from_ref(&integrated),
+            std::slice::from_ref(&legacy_integrated),
             RuntimePerformanceMode::Auto
         )
         .is_err());
+        assert!(choose_device(
+            std::slice::from_ref(&generic_radeon),
+            RuntimePerformanceMode::Auto
+        )
+        .is_err());
+        assert!(choose_device(std::slice::from_ref(&tiny_igpu), RuntimePerformanceMode::Auto).is_err());
         assert!(choose_device(std::slice::from_ref(&small), RuntimePerformanceMode::Auto).is_err());
+
         assert_eq!(
             choose_device(
-                &[integrated.clone(), good.clone()],
+                std::slice::from_ref(&capable_amd_igpu),
+                RuntimePerformanceMode::Auto
+            )
+            .unwrap()
+            .name,
+            capable_amd_igpu.name
+        );
+        assert_eq!(
+            choose_device(
+                std::slice::from_ref(&capable_intel_igpu),
+                RuntimePerformanceMode::Auto
+            )
+            .unwrap()
+            .name,
+            capable_intel_igpu.name
+        );
+        assert_eq!(
+            choose_device(
+                &[capable_amd_igpu.clone(), smaller_dedicated.clone()],
+                RuntimePerformanceMode::Auto
+            )
+            .unwrap()
+            .name,
+            smaller_dedicated.name
+        );
+        assert_eq!(
+            choose_device(
+                &[legacy_integrated.clone(), good.clone()],
                 RuntimePerformanceMode::Auto
             )
             .unwrap()
             .name,
             good.name
         );
-        // An explicit GPU preference accepts integrated GPUs and smaller cards.
-        assert!(choose_device(&[integrated], RuntimePerformanceMode::Gpu).is_ok());
+        // An explicit GPU preference accepts legacy integrated GPUs and smaller cards.
+        assert!(choose_device(&[legacy_integrated], RuntimePerformanceMode::Gpu).is_ok());
         assert!(choose_device(&[small], RuntimePerformanceMode::Gpu).is_ok());
         assert!(choose_device(&[], RuntimePerformanceMode::Gpu).is_err());
     }
@@ -786,7 +1014,13 @@ mod tests {
         assert!(joined.contains("--ctx-size 8192"));
         assert!(joined.contains("--parallel 1"));
         assert!(joined.contains("--reasoning off"));
-        assert!(joined.contains("--presence-penalty 1.5"));
+        assert!(joined.contains("--flash-attn on"));
+        assert!(joined.contains("--cache-type-k q8_0"));
+        assert!(joined.contains("--cache-type-v q8_0"));
+        assert!(joined.contains("--temp 1.0"));
+        assert!(joined.contains("--top-p 0.95"));
+        assert!(joined.contains("--top-k 64"));
+        assert!(!joined.contains("--presence-penalty"));
         assert!(args.contains(&"--no-warmup".to_string()));
         assert!(!chat_server_args(true).contains(&"--no-warmup".to_string()));
     }
@@ -814,5 +1048,74 @@ mod tests {
             })
         );
         assert_eq!(summary.primary_backend, Some(RuntimeBackend::Vulkan));
+    }
+
+    #[test]
+    fn host_tuning_picks_physical_decode_threads_and_k8v4_on_low_ram_cpu() {
+        let low_ram_laptop = HostHardwareProfile {
+            physical_cores: 2,
+            logical_cores: 4,
+            total_memory_mib: 8 * 1024,
+            available_memory_mib: 3 * 1024,
+        };
+        assert_eq!(optimal_cpu_threads(low_ram_laptop), (2, 4));
+        assert_eq!(
+            select_kv_cache_types(low_ram_laptop, RuntimeBackend::Cpu),
+            ("q8_0", "q4_0")
+        );
+        assert_eq!(runtime_kv_label("q8_0", "q4_0"), "k8v4");
+
+        let args = chat_server_args_for_host(false, RuntimeBackend::Cpu, low_ram_laptop, &[]);
+        let joined = args.join(" ");
+        assert!(joined.contains("--cache-type-k q8_0"));
+        assert!(joined.contains("--cache-type-v q4_0"));
+        assert!(joined.contains("-t 2 -tb 4"));
+    }
+
+    #[test]
+    fn host_tuning_respects_explicit_overrides_and_keeps_q8_on_high_ram_or_gpu() {
+        let high_ram_workstation = HostHardwareProfile {
+            physical_cores: 8,
+            logical_cores: 16,
+            total_memory_mib: 32 * 1024,
+            available_memory_mib: 20 * 1024,
+        };
+        assert_eq!(
+            select_kv_cache_types(high_ram_workstation, RuntimeBackend::Cpu),
+            ("q8_0", "q8_0")
+        );
+        assert_eq!(
+            select_kv_cache_types(
+                HostHardwareProfile {
+                    total_memory_mib: 8 * 1024,
+                    available_memory_mib: 2 * 1024,
+                    ..high_ram_workstation
+                },
+                RuntimeBackend::Vulkan
+            ),
+            ("q8_0", "q8_0")
+        );
+
+        let low_ram = HostHardwareProfile {
+            physical_cores: 4,
+            logical_cores: 8,
+            total_memory_mib: 8 * 1024,
+            available_memory_mib: 3 * 1024,
+        };
+        let args = chat_server_args_for_host(
+            true,
+            RuntimeBackend::Cpu,
+            low_ram,
+            &[
+                "--cache-type-v".to_string(),
+                "f16".to_string(),
+                "--threads=6".to_string(),
+            ],
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--cache-type-v q8_0"));
+        assert!(!joined.contains("-t 4"));
+        assert!(joined.contains("-tb 8"));
+        assert!(ngram_spec_args().contains(&"ngram-simple".to_string()));
     }
 }

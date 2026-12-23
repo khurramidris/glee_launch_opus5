@@ -11,6 +11,7 @@ import type {
   ChatMemory,
   ChatSummary,
   GenerationPreset,
+  RuntimeState,
   UserProfile,
 } from "../../types";
 
@@ -139,6 +140,52 @@ export function snippetPreview(content: string, maxLength = 220): string {
     return normalized;
   }
   return `${normalized.slice(0, maxLength - 3)}...`;
+}
+
+export function formatBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = value;
+  let unitIndex = 0;
+  while (size >= 1024 && unitIndex < units.length - 1) {
+    size /= 1024;
+    unitIndex += 1;
+  }
+  const precision = unitIndex === 0 || size >= 10 ? 0 : 1;
+  return `${size.toFixed(precision)} ${units[unitIndex]}`;
+}
+
+export function displayTime(iso: string): string {
+  if (!iso) {
+    return "";
+  }
+  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export function displayDate(iso: string): string {
+  if (!iso) {
+    return "Unknown";
+  }
+  return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+}
+
+export function runtimeStatusText(runtime: RuntimeState): string {
+  if (runtime.status === "running") {
+    return "Running";
+  }
+  if (runtime.status === "starting") {
+    return "Starting";
+  }
+  if (runtime.status === "error") {
+    return "Error";
+  }
+  return "Stopped";
+}
+
+export function fileBaseName(path: string): string {
+  return path.split(/[/\\]/).pop() || path;
 }
 
 export function emptyMemory(chatId: string): ChatMemory {

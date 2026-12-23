@@ -1,14 +1,21 @@
 import type { ReactNode } from "react";
 import { GleeIcon } from "../../components/glee-icon";
+import { useDiagnosticsStore } from "../../stores";
 import type {
   DatabaseBackup,
   DiagnosticsSnapshot,
   RuntimeState,
 } from "../../types";
 import {
+  displayDate,
+  formatBytes,
+  runtimeStatusText,
+} from "../app/app-domain";
+import {
   buildRuntimeRecoveryMessage,
   formatHealthStatus,
   formatIndexingStatus,
+  formatTurnTelemetrySummary,
   highestPriorityHealthCheck,
   summarizeDiagnostics,
 } from "./diagnostics-domain";
@@ -31,45 +38,6 @@ interface DiagnosticsWorkspaceProps {
   onBack?: () => void;
 }
 
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) {
-    return "0 B";
-  }
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let size = value;
-  let unitIndex = 0;
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex += 1;
-  }
-  const precision = unitIndex === 0 || size >= 10 ? 0 : 1;
-  return `${size.toFixed(precision)} ${units[unitIndex]}`;
-}
-
-function displayDate(iso: string): string {
-  if (!iso) {
-    return "Unknown";
-  }
-  return new Date(iso).toLocaleDateString([], {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-}
-
-function runtimeStatusText(runtime: RuntimeState): string {
-  if (runtime.status === "running") {
-    return "Running";
-  }
-  if (runtime.status === "starting") {
-    return "Starting";
-  }
-  if (runtime.status === "error") {
-    return "Error";
-  }
-  return "Stopped";
-}
-
 export function DiagnosticsWorkspace({
   diagnostics,
   runtime,
@@ -88,6 +56,10 @@ export function DiagnosticsWorkspace({
   onBack,
 }: DiagnosticsWorkspaceProps) {
   const priorityHealthCheck = highestPriorityHealthCheck(diagnostics);
+  const lastTurnTelemetry = useDiagnosticsStore((state) => state.lastTurnTelemetry);
+  const telemetrySummary = lastTurnTelemetry
+    ? formatTurnTelemetrySummary(lastTurnTelemetry)
+    : null;
 
   return (
     <div className="diagnostics-workspace" aria-label="Diagnostics and recovery">
@@ -238,7 +210,24 @@ export function DiagnosticsWorkspace({
           <li><span>Endpoint</span><strong>{runtime.endpoint}</strong></li>
           <li><span>Runtime log</span><strong>{runtime.logFile ?? "Unavailable"}</strong></li>
           <li><span>Active model</span><strong>{activeModelName ?? "Not selected"}</strong></li>
+          {runtime.selection?.kvCacheType ? (
+            <li><span>KV cache</span><strong>{runtime.selection.kvCacheType}</strong></li>
+          ) : null}
+          {runtime.selection?.cpuThreads ? (
+            <li><span>CPU threads</span><strong>{runtime.selection.cpuThreads}</strong></li>
+          ) : null}
         </ul>
+        {telemetrySummary ? (
+          <div className="detail-subsection" aria-label="Last turn performance">
+            <h5>Last Turn Performance</h5>
+            <ul className="meta-list">
+              <li><span>Decode speed</span><strong>{telemetrySummary.decodeSpeed}</strong></li>
+              <li><span>Time to first token</span><strong>{telemetrySummary.ttft}</strong></li>
+              <li><span>Prefix cache reuse</span><strong>{telemetrySummary.prefixCache}</strong></li>
+              <li><span>Prompt speed</span><strong>{telemetrySummary.promptSpeed}</strong></li>
+            </ul>
+          </div>
+        ) : null}
       </section>
 
       <section className="detail-section">

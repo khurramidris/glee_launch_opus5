@@ -306,6 +306,8 @@ interface RawRuntimeSelectionInfo {
   fallback_reason?: string | null;
   detected_gpus?: RawDetectedGpuDevice[] | null;
   backend_log_summary?: string | null;
+  kv_cache_type?: string | null;
+  cpu_threads?: number | string | null;
 }
 
 interface RawBootstrapState {
@@ -521,6 +523,11 @@ function mapRuntimeSelection(record: RawRuntimeSelectionInfo | null | undefined)
     fallbackReason: toOptionalString(record.fallback_reason),
     detectedGpus: (record.detected_gpus ?? []).map(mapDetectedGpu),
     backendLogSummary: toOptionalString(record.backend_log_summary),
+    kvCacheType: toOptionalString(record.kv_cache_type),
+    cpuThreads:
+      record.cpu_threads === null || record.cpu_threads === undefined
+        ? undefined
+        : toNumber(record.cpu_threads, 0) || undefined,
   };
 }
 

@@ -6,6 +6,7 @@ import type {
   IndexingHealthStatus,
   RuntimePerformanceMode,
   RuntimeState,
+  TurnTelemetryRecord,
 } from "../../types";
 
 export interface RuntimeRecoveryPlan {
@@ -382,4 +383,58 @@ export function summarizeDiagnostics(snapshot: DiagnosticsSnapshot | null): stri
   }
   const counts = countHealthChecks(snapshot.startup.checks);
   return `${counts.ok} healthy, ${counts.warn} warnings, ${counts.error} errors`;
+}
+
+export interface TurnTelemetrySummary {
+  decodeSpeed: string;
+  ttft: string;
+  prefixCache: string;
+  promptSpeed: string;
+}
+
+function formatDurationMs(ms: number | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+    return "-";
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export function formatTurnTelemetrySummary(
+  record: TurnTelemetryRecord,
+): TurnTelemetrySummary {
+  const decodeSpeed =
+    typeof record.tokensPerSecond === "number" &&
+    Number.isFinite(record.tokensPerSecond) &&
+    record.tokensPerSecond > 0
+      ? `${record.tokensPerSecond.toFixed(1)} tok/s`
+      : "-";
+  const promptSpeed =
+    typeof record.promptPerSecond === "number" &&
+    Number.isFinite(record.promptPerSecond) &&
+    record.promptPerSecond > 0
+      ? `${record.promptPerSecond.toFixed(1)} tok/s`
+      : "-";
+  const ttft = formatDurationMs(record.ttftMs);
+
+  let prefixCache = "-";
+  if (typeof record.cacheTokens === "number") {
+    const prompt = record.promptTokens ?? 0;
+    const total = record.cacheTokens + prompt;
+    if (total > 0) {
+      const pct = Math.round((record.cacheTokens / total) * 100);
+      prefixCache = `${record.cacheTokens} / ${total} (${pct}%)`;
+    } else {
+      prefixCache = `${record.cacheTokens} toks`;
+    }
+  }
+
+  return {
+    decodeSpeed,
+    ttft,
+    prefixCache,
+    promptSpeed,
+  };
 }

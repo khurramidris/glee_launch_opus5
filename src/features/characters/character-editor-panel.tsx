@@ -2,6 +2,7 @@ import type { FormEvent, ReactNode } from "react";
 import type { Character } from "../../types";
 import type { CharacterDraft, CharacterEditorMode } from "../../stores/character-store";
 import { useCharacterPortrait } from "./use-character-portrait";
+import { fileBaseName } from "../app/app-domain";
 
 interface CharacterEditorPanelProps {
   editorMode: CharacterEditorMode;
@@ -95,10 +96,6 @@ function CharacterSection({
       {children}
     </section>
   );
-}
-
-function fileBaseName(path: string): string {
-  return path.split(/[/\\]/).pop() || path;
 }
 
 export function CharacterEditorPanel({

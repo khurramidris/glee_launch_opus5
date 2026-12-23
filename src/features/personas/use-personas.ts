@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import * as api from "../../api/tauri";
 import { normalizeError } from "../app/app-domain";
 import { useAppStore } from "../../stores/app-store";
@@ -6,7 +7,7 @@ import { usePersonaStore } from "../../stores/persona-store";
 import { usePresetStore } from "../../stores/preset-store";
 
 export function usePersonas() {
-  const { setNotice } = useAppStore();
+  const setNotice = useAppStore((state) => state.setNotice);
   const {
     personas,
     loaded,
@@ -19,8 +20,24 @@ export function usePersonas() {
     startCreatePersona,
     startEditPersona,
     setSavingPersona,
-  } = usePersonaStore();
-  const { setPresetProfileByChat } = usePresetStore();
+  } = usePersonaStore(
+    useShallow((state) => ({
+      personas: state.personas,
+      loaded: state.loaded,
+      editingPersonaId: state.editingPersonaId,
+      personaDraft: state.personaDraft,
+      savingPersona: state.savingPersona,
+      setPersonas: state.setPersonas,
+      setLoaded: state.setLoaded,
+      setPersonaDraft: state.setPersonaDraft,
+      startCreatePersona: state.startCreatePersona,
+      startEditPersona: state.startEditPersona,
+      setSavingPersona: state.setSavingPersona,
+    })),
+  );
+  const setPresetProfileByChat = usePresetStore(
+    (state) => state.setPresetProfileByChat,
+  );
 
   useEffect(() => {
     if (loaded) {

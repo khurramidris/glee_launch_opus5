@@ -1,5 +1,7 @@
 import { create } from "zustand";
-import type { DatabaseBackup, DiagnosticsSnapshot } from "../types";
+import type { DatabaseBackup, DiagnosticsSnapshot, TurnTelemetryRecord } from "../types";
+
+const MAX_TURN_TELEMETRY_RECORDS = 20;
 
 interface DiagnosticsState {
   snapshot: DiagnosticsSnapshot | null;
@@ -8,6 +10,8 @@ interface DiagnosticsState {
   creatingDatabaseBackup: boolean;
   restoringDatabase: boolean;
   databaseBackups: DatabaseBackup[];
+  lastTurnTelemetry: TurnTelemetryRecord | null;
+  recentTurnTelemetry: TurnTelemetryRecord[];
 
   setSnapshot: (snapshot: DiagnosticsSnapshot | null) => void;
   setLoadingDiagnostics: (loading: boolean) => void;
@@ -15,6 +19,7 @@ interface DiagnosticsState {
   setCreatingDatabaseBackup: (creating: boolean) => void;
   setRestoringDatabase: (restoring: boolean) => void;
   setDatabaseBackups: (backups: DatabaseBackup[]) => void;
+  recordTurnTelemetry: (record: TurnTelemetryRecord) => void;
 }
 
 export const diagnosticsStore = create<DiagnosticsState>()((set) => ({
@@ -24,6 +29,8 @@ export const diagnosticsStore = create<DiagnosticsState>()((set) => ({
   creatingDatabaseBackup: false,
   restoringDatabase: false,
   databaseBackups: [],
+  lastTurnTelemetry: null,
+  recentTurnTelemetry: [],
 
   setSnapshot: (snapshot) => set({ snapshot }),
   setLoadingDiagnostics: (loadingDiagnostics) => set({ loadingDiagnostics }),
@@ -31,6 +38,14 @@ export const diagnosticsStore = create<DiagnosticsState>()((set) => ({
   setCreatingDatabaseBackup: (creatingDatabaseBackup) => set({ creatingDatabaseBackup }),
   setRestoringDatabase: (restoringDatabase) => set({ restoringDatabase }),
   setDatabaseBackups: (databaseBackups) => set({ databaseBackups }),
+  recordTurnTelemetry: (record) =>
+    set((state) => ({
+      lastTurnTelemetry: record,
+      recentTurnTelemetry: [record, ...state.recentTurnTelemetry].slice(
+        0,
+        MAX_TURN_TELEMETRY_RECORDS,
+      ),
+    })),
 }));
 
 export const useDiagnosticsStore = diagnosticsStore;

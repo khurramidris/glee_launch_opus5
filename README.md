@@ -21,11 +21,11 @@ Get the latest installer from the [Releases](../../releases/latest) page.
 | macOS 14 Sonoma or newer (Apple Silicon or Intel) | `Glee_<version>_universal.dmg` |
 
 Install it like any other app. The first time Glee opens, it downloads its AI
-model and engine once (about 1.3 GB). After that, Glee works without an
+model and engine once (about 2.7 GB). After that, Glee works without an
 internet connection. Glee tells you when a new version is out and can
 download it for you (turn this off under **Settings → Updates**).
 
-**Computer requirements:** 8 GB of RAM and about 3 GB of free disk space.
+**Computer requirements:** 8 GB of RAM and about 5 GB of free disk space.
 A dedicated graphics card or an Apple Silicon Mac makes replies faster but is
 not required.
 
@@ -63,10 +63,10 @@ missing Microsoft Edge WebView2, the installer's WebView2 bootstrapper. See
 
 ## The AI inside
 
-- Chat model: [Ternary Bonsai 2 4B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf)
-  by PrismML, a 1.1 GB ternary model based on Qwen3.5-4B (Apache-2.0).
-- Engine: [PrismML's llama.cpp](https://github.com/PrismML-Eng/llama.cpp),
-  with Metal on Apple Silicon, Vulkan on capable Windows graphics cards, and
+- Chat model: [Gemma 4 E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF)
+  by Google DeepMind (QAT, Unsloth Dynamic 4-bit GGUF, ~2.6 GB, Apache-2.0).
+- Engine: [llama.cpp](https://github.com/ggml-org/llama.cpp) (`v1.1.1` / `b12977`),
+  with Metal on Apple Silicon, Vulkan on capable Windows and Linux graphics cards, and
   optimized CPU code everywhere else.
 - Memory search: BGE Small embeddings with
   [sqlite-vec](https://github.com/asg017/sqlite-vec).

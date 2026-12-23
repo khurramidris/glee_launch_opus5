@@ -986,7 +986,7 @@ describe("prepareResponseRequest", () => {
       ],
       sampling: {},
       runtime: {
-        model: "ternary-bonsai-2-4b-pq2_0",
+        model: "gemma-4-e2b-it-qat-ud-q4_k_xl",
         stream: true,
       },
     });
@@ -1042,7 +1042,7 @@ describe("prepareResponseRequest", () => {
         },
       ],
       sampling: {},
-      runtime: { model: "ternary-bonsai-2-4b-pq2_0", stream: true },
+      runtime: { model: "gemma-4-e2b-it-qat-ud-q4_k_xl", stream: true },
     });
 
     const notes = turnNotesOf(prepared.compiledPrompt);

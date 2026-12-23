@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
 } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   appendMessage,
   branchChat,
@@ -26,7 +27,11 @@ import {
   dedupeIds,
   isGroupChatMode,
 } from "../../lib/chat-domain";
-import { parseLlamaSseStream } from "../../lib/sse";
+import {
+  normalizeCompletionTimings,
+  normalizeTokenUsage,
+  parseLlamaSseStream,
+} from "../../lib/sse";
 import { runtimeFetch } from "../../lib/runtime-fetch";
 import {
   buildResponseRetrievalHints,
@@ -58,6 +63,7 @@ import {
   profileStore,
   presetStore,
 } from "../../stores";
+import { diagnosticsStore } from "../../stores/diagnostics-store";
 import { effectiveUserProfile } from "../personas/effective-profile";
 import { extensionRegistry } from "../../extensions-runtime";
 import { maybeUpdateAutoSummary } from "./auto-summary";
@@ -72,6 +78,7 @@ import type {
   ContextEntry,
   LlamaChatCompletionResponse,
   LlamaChatRequest,
+  LlamaCompletionTimings,
   LlamaTokenUsage,
   MemorySnippet,
   UserProfile,
@@ -646,27 +653,6 @@ async function fetchTextWithTimeout(
   }
 }
 
-function normalizeTokenUsage(
-  usage: LlamaChatCompletionResponse["usage"],
-): LlamaTokenUsage | undefined {
-  if (!usage) {
-    return undefined;
-  }
-  const normalized: LlamaTokenUsage = {
-    promptTokens:
-      typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : undefined,
-    completionTokens:
-      typeof usage.completion_tokens === "number"
-        ? usage.completion_tokens
-        : undefined,
-    totalTokens:
-      typeof usage.total_tokens === "number" ? usage.total_tokens : undefined,
-  };
-  return Object.values(normalized).some((value) => value !== undefined)
-    ? normalized
-    : undefined;
-}
-
 export function useChatOrchestration(
   composerRef: RefObject<HTMLTextAreaElement | null>,
   persistMemory: (
@@ -675,9 +661,25 @@ export function useChatOrchestration(
     expectedHistoryEpoch?: number,
   ) => Promise<void>,
 ) {
-  const { setDetailTab, setNotice } = useAppStore();
-  const { runtime, models } = useModelStore();
-  const { characters, activeCharacterId, setActiveCharacterId } = useCharacterStore();
+  const { setDetailTab, setNotice } = useAppStore(
+    useShallow((state) => ({
+      setDetailTab: state.setDetailTab,
+      setNotice: state.setNotice,
+    })),
+  );
+  const { runtime, models } = useModelStore(
+    useShallow((state) => ({
+      runtime: state.runtime,
+      models: state.models,
+    })),
+  );
+  const { characters, activeCharacterId, setActiveCharacterId } = useCharacterStore(
+    useShallow((state) => ({
+      characters: state.characters,
+      activeCharacterId: state.activeCharacterId,
+      setActiveCharacterId: state.setActiveCharacterId,
+    })),
+  );
   const {
     chats,
     activeChatId,
@@ -700,13 +702,52 @@ export function useChatOrchestration(
     setCreatingGroup,
     startEditMessage,
     cancelEditMessage,
-  } = useChatStore();
-  const { setActiveContextHits, setActiveMemoryHits } = useContextStore();
-  const { userProfile, relationshipStateByChat } = useProfileStore();
+  } = useChatStore(
+    useShallow((state) => ({
+      chats: state.chats,
+      activeChatId: state.activeChatId,
+      messagesByChat: state.messagesByChat,
+      participantsByChat: state.participantsByChat,
+      memoryByChat: state.memoryByChat,
+      replyStateByChat: state.replyStateByChat,
+      editingMessageDraft: state.editingMessageDraft,
+      setChats: state.setChats,
+      setActiveChatId: state.setActiveChatId,
+      setComposerInput: state.setComposerInput,
+      setReplyState: state.setReplyState,
+      setStreaming: state.setStreaming,
+      setMessagesByChat: state.setMessagesByChat,
+      setParticipantsByChat: state.setParticipantsByChat,
+      setMemoryByChat: state.setMemoryByChat,
+      setMessageActionBusyId: state.setMessageActionBusyId,
+      setGroupBuilderOpen: state.setGroupBuilderOpen,
+      setGroupTitle: state.setGroupTitle,
+      setCreatingGroup: state.setCreatingGroup,
+      startEditMessage: state.startEditMessage,
+      cancelEditMessage: state.cancelEditMessage,
+    })),
+  );
+  const { setActiveContextHits, setActiveMemoryHits } = useContextStore(
+    useShallow((state) => ({
+      setActiveContextHits: state.setActiveContextHits,
+      setActiveMemoryHits: state.setActiveMemoryHits,
+    })),
+  );
+  const { userProfile, relationshipStateByChat } = useProfileStore(
+    useShallow((state) => ({
+      userProfile: state.userProfile,
+      relationshipStateByChat: state.relationshipStateByChat,
+    })),
+  );
   const {
     activeGenerationPresetId,
     generationPresets,
-  } = usePresetStore();
+  } = usePresetStore(
+    useShallow((state) => ({
+      activeGenerationPresetId: state.activeGenerationPresetId,
+      generationPresets: state.generationPresets,
+    })),
+  );
 
   const generationAbortByChatRef = useRef<Record<string, AbortController | null>>({});
   const chatCancelTokenRef = useRef<Record<string, number>>({});
@@ -974,6 +1015,7 @@ export function useChatOrchestration(
           content: string;
           finishReason?: string;
           usage?: LlamaTokenUsage;
+          timings?: LlamaCompletionTimings;
         }> {
           const normalizedBody =
             body && typeof body === "object"
@@ -1008,6 +1050,9 @@ export function useChatOrchestration(
             content: payload.choices?.[0]?.message?.content ?? "",
             ...(typeof finishReason === "string" ? { finishReason } : {}),
             ...(payload.usage ? { usage: normalizeTokenUsage(payload.usage) } : {}),
+            ...(payload.timings
+              ? { timings: normalizeCompletionTimings(payload.timings) }
+              : {}),
           };
         }
 
@@ -1019,9 +1064,11 @@ export function useChatOrchestration(
         });
         const streamStartedAt = Date.now();
         let firstTokenRecorded = false;
+        let ttftMs: number | undefined;
         let lastPreviewAt = 0;
         let finishReason: string | undefined;
         let tokenUsage: LlamaTokenUsage | undefined;
+        let completionTimings: LlamaCompletionTimings | undefined;
         let streamFallbackUsed = false;
         const updateStreamingPreview = (force = false) => {
           const now = Date.now();
@@ -1096,10 +1143,8 @@ export function useChatOrchestration(
             if (delta.content) {
               if (!firstTokenRecorded) {
                 firstTokenRecorded = true;
-                diagnostics.recordTiming(
-                  "time_to_first_token",
-                  Date.now() - streamStartedAt,
-                );
+                ttftMs = Date.now() - streamStartedAt;
+                diagnostics.recordTiming("time_to_first_token", ttftMs);
               }
               rawContent += delta.content;
               updateStreamingPreview();
@@ -1109,6 +1154,9 @@ export function useChatOrchestration(
             }
             if (delta.usage) {
               tokenUsage = delta.usage;
+            }
+            if (delta.timings) {
+              completionTimings = delta.timings;
             }
           }
           updateStreamingPreview(true);
@@ -1126,6 +1174,7 @@ export function useChatOrchestration(
             rawContent = fallback.content;
             finishReason = fallback.finishReason;
             tokenUsage = fallback.usage;
+            completionTimings = fallback.timings;
             streamFallbackUsed = true;
             latestPreview = buildStreamingPreview(rawContent, preparedResponse);
             setStreaming(chatId, {
@@ -1176,22 +1225,26 @@ export function useChatOrchestration(
           }) || rawContent;
         diagnostics.recordSanitizedOutput(compactInvalidDraft);
         const finalizeStartedAt = Date.now();
+        let repairCount = 0;
         const evaluation = await finalizeResponseOutput({
           rawOutput: rawContent,
           // Stopped at the token limit, not at a natural end of the reply.
           truncated: finishReason === "length",
           prepared: preparedResponse,
-          repair: async (instruction) =>
-            fetchNonStreamingCompletion(
+          repair: async (instruction) => {
+            repairCount += 1;
+            const completion = await fetchNonStreamingCompletion(
               buildCanonicalRepairRequestBody({
                 preparedResponse,
                 repairInstruction: instruction,
                 invalidDraft: compactInvalidDraft,
               }),
-            ).then((completion) => ({
+            );
+            return {
               content: completion.content,
               truncated: completion.finishReason === "length",
-            })),
+            };
+          },
           fallbackReply: `${speaker?.name ?? "Assistant"} has no response yet.`,
           diagnostics,
         });
@@ -1205,6 +1258,44 @@ export function useChatOrchestration(
         }
 
         diagnostics.recordLifecycle("finalized");
+        const totalMs = Date.now() - streamStartedAt;
+        const cacheTokens = completionTimings?.cacheTokens;
+        const promptTokens =
+          completionTimings?.promptTokens ?? tokenUsage?.promptTokens;
+        const predictedTokens =
+          completionTimings?.predictedTokens ?? tokenUsage?.completionTokens;
+        const totalPromptTokens =
+          cacheTokens !== undefined && promptTokens !== undefined
+            ? cacheTokens + promptTokens
+            : undefined;
+        const cacheHitRatio =
+          totalPromptTokens && totalPromptTokens > 0 && cacheTokens !== undefined
+            ? cacheTokens / totalPromptTokens
+            : undefined;
+        const decodeWindowMs =
+          completionTimings?.predictedMs ??
+          (ttftMs !== undefined ? Math.max(1, totalMs - ttftMs) : totalMs);
+        const tokensPerSecond =
+          completionTimings?.predictedPerSecond ??
+          (predictedTokens !== undefined && predictedTokens > 0 && decodeWindowMs > 0
+            ? predictedTokens / (decodeWindowMs / 1000)
+            : undefined);
+        diagnosticsStore.getState().recordTurnTelemetry({
+          chatId,
+          recordedAt: new Date().toISOString(),
+          model: activeModelName,
+          ...(ttftMs !== undefined ? { ttftMs } : {}),
+          totalMs,
+          ...(promptTokens !== undefined ? { promptTokens } : {}),
+          ...(cacheTokens !== undefined ? { cacheTokens } : {}),
+          ...(cacheHitRatio !== undefined ? { cacheHitRatio } : {}),
+          ...(predictedTokens !== undefined ? { predictedTokens } : {}),
+          ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+          ...(completionTimings?.promptPerSecond !== undefined
+            ? { promptPerSecond: completionTimings.promptPerSecond }
+            : {}),
+          repairCount,
+        });
         flushAfterAppend = true;
         return { content: evaluation.finalReply, diagnostics };
       } catch (error) {

@@ -13,27 +13,13 @@ import { IconLabel } from "../../components/glee-icon";
 import type { ChatView, MessageView } from "../../extensions";
 import type { StreamingState } from "../../stores/chat-store";
 import type { Character, ChatMessage, ChatSummary } from "../../types";
-import { textOr } from "../app/app-domain";
+import { displayDate, displayTime, textOr } from "../app/app-domain";
 import { CharacterAvatar, themeForCharacter } from "../characters/character-avatar";
 import { MessageExtensionActions } from "../extensions/extension-slots";
 import { isGenerationFailureContent } from "./generation-failure";
 import { GenerationFailureEvent } from "./generation-failure-event";
 import type { ReplyPresentation } from "./reply-presentation";
 import { nextStreamingTextFrame } from "./streaming-presentation";
-
-function displayTime(iso: string): string {
-  if (!iso) {
-    return "";
-  }
-  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function displayDate(iso: string): string {
-  if (!iso) {
-    return "Unknown";
-  }
-  return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
-}
 
 export function SmoothStreamingContent({
   content,

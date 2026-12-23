@@ -1,6 +1,8 @@
 import type {
   ChatCompletionDelta,
   LlamaChatCompletionChunk,
+  LlamaCompletionTimings,
+  LlamaRawTimings,
   LlamaTokenUsage,
 } from "../types";
 
@@ -29,20 +31,42 @@ function normalizePositiveTimeout(value: number | undefined, fallback: number): 
     : fallback;
 }
 
-function tokenUsage(chunk: LlamaChatCompletionChunk): LlamaTokenUsage | undefined {
-  const usage = chunk.usage;
+function finiteNonNegative(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+export function normalizeTokenUsage(
+  usage: LlamaChatCompletionChunk["usage"],
+): LlamaTokenUsage | undefined {
   if (!usage) {
     return undefined;
   }
   const normalized: LlamaTokenUsage = {
-    promptTokens:
-      typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : undefined,
-    completionTokens:
-      typeof usage.completion_tokens === "number"
-        ? usage.completion_tokens
-        : undefined,
-    totalTokens:
-      typeof usage.total_tokens === "number" ? usage.total_tokens : undefined,
+    promptTokens: finiteNonNegative(usage.prompt_tokens),
+    completionTokens: finiteNonNegative(usage.completion_tokens),
+    totalTokens: finiteNonNegative(usage.total_tokens),
+  };
+  return Object.values(normalized).some((value) => value !== undefined)
+    ? normalized
+    : undefined;
+}
+
+export function normalizeCompletionTimings(
+  timings: LlamaRawTimings | undefined,
+): LlamaCompletionTimings | undefined {
+  if (!timings) {
+    return undefined;
+  }
+  const normalized: LlamaCompletionTimings = {
+    cacheTokens: finiteNonNegative(timings.cache_n),
+    promptTokens: finiteNonNegative(timings.prompt_n),
+    promptMs: finiteNonNegative(timings.prompt_ms),
+    promptPerSecond: finiteNonNegative(timings.prompt_per_second),
+    predictedTokens: finiteNonNegative(timings.predicted_n),
+    predictedMs: finiteNonNegative(timings.predicted_ms),
+    predictedPerSecond: finiteNonNegative(timings.predicted_per_second),
   };
   return Object.values(normalized).some((value) => value !== undefined)
     ? normalized
@@ -68,11 +92,13 @@ function parseChunkPayload(payload: string): { delta?: ChatCompletionDelta; done
   const choice = chunk.choices?.[0];
   const content = choice?.delta?.content;
   const finishReason = choice?.finish_reason;
-  const usage = tokenUsage(chunk);
+  const usage = normalizeTokenUsage(chunk.usage);
+  const timings = normalizeCompletionTimings(chunk.timings);
   if (
     (typeof content === "string" && content.length > 0) ||
     finishReason !== undefined ||
-    usage
+    usage ||
+    timings
   ) {
     return {
       done: false,
@@ -80,6 +106,7 @@ function parseChunkPayload(payload: string): { delta?: ChatCompletionDelta; done
         content: typeof content === "string" ? content : "",
         ...(finishReason === undefined ? {} : { finishReason }),
         ...(usage ? { usage } : {}),
+        ...(timings ? { timings } : {}),
       },
     };
   }

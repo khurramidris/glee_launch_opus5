@@ -20,10 +20,11 @@ import {
   fitChatMessagesToContextWindow,
 } from "./token-budget";
 
-// Ternary Bonsai 2's recommended non-thinking profile. top-k, min-p, and the
-// presence penalty are set as llama-server defaults by the desktop backend.
-const DEFAULT_TEMPERATURE = 0.7;
-const DEFAULT_TOP_P = 0.8;
+// Gemma 4 E2B's recommended non-thinking profile. top-k, min-p, Flash
+// Attention, and the quantized KV cache are set as llama-server defaults by
+// the desktop backend.
+const DEFAULT_TEMPERATURE = 1.0;
+const DEFAULT_TOP_P = 0.95;
 const DEFAULT_MAX_TOKENS = 512;
 const DEFAULT_REPEAT_PENALTY = 1.0;
 

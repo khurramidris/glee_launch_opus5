@@ -57,6 +57,27 @@ describe("parseLlamaSseStream", () => {
     });
   });
 
+  it("captures llama-server timings from terminal chunks", async () => {
+    const stream = streamFromFragments([
+      'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"cache_n":96,"prompt_n":24,"prompt_ms":120.5,"prompt_per_second":199.1,"predicted_n":16,"predicted_ms":800.0,"predicted_per_second":20.0}}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+
+    const deltas = await collect(parseLlamaSseStream(stream));
+    const terminal = deltas[deltas.length - 1];
+
+    expect(terminal?.timings).toEqual({
+      cacheTokens: 96,
+      promptTokens: 24,
+      promptMs: 120.5,
+      promptPerSecond: 199.1,
+      predictedTokens: 16,
+      predictedMs: 800,
+      predictedPerSecond: 20,
+    });
+  });
+
   it("rejects malformed JSON instead of silently dropping model output", async () => {
     const stream = streamFromFragments([
       'data: {"choices": definitely-not-json}\n\n',

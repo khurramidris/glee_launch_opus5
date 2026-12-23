@@ -39,8 +39,9 @@ const REQUIRED_PLATFORMS = ["windows-x64", "macos-arm64", "macos-x64"];
 // Keep in sync with chat_server_args() in src-tauri/src/runtime_selection.rs.
 const CHAT_ARGS = [
   "--ctx-size", "8192", "--parallel", "1", "--jinja", "--reasoning", "off",
-  "--temp", "0.7", "--top-p", "0.8", "--top-k", "20", "--min-p", "0",
-  "--presence-penalty", "1.5", "--repeat-penalty", "1.0", "--cache-ram", "512",
+  "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "64", "--min-p", "0",
+  "--repeat-penalty", "1.0", "--cache-ram", "512",
 ];
 
 const readManifest = () => JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -216,7 +217,10 @@ async function gpuCheck(port, key) {
     signal: AbortSignal.timeout(120_000),
   });
   const body = await response.json();
-  return body.choices?.[0]?.message?.content ?? "";
+  return {
+    answer: body.choices?.[0]?.message?.content ?? "",
+    predictedPerSecond: body.timings?.predicted_per_second,
+  };
 }
 
 export function answerLooksRight(answer) {
@@ -345,16 +349,18 @@ async function smoke({ runEval }) {
     await waitForHealth(chatPort, chatServer, "chat");
     if (runtime.backend !== "cpu") {
       // Mirrors gpu_check::verify in the app: a GPU can come up healthy and still
-      // compute garbage (GitHub's virtual macOS GPU does), so check, then use the CPU.
-      const answer = await gpuCheck(chatPort, key);
-      if (answerLooksRight(answer)) {
+      // compute garbage (GitHub's virtual macOS GPU does) or crawl on CPU fallback,
+      // so check, then use the CPU.
+      const { answer, predictedPerSecond } = await gpuCheck(chatPort, key);
+      const speedOk = typeof predictedPerSecond !== "number" || !Number.isFinite(predictedPerSecond) || predictedPerSecond >= 2.0;
+      if (answerLooksRight(answer) && speedOk) {
         notice("gpu check", `${runtime.backend} answered ${JSON.stringify(answer)}`);
       } else {
-        notice("gpu check failed", `${runtime.backend} answered ${JSON.stringify(answer.slice(0, 60))}; continuing on the CPU like the app does`);
+        notice("gpu check failed", `${runtime.backend} answered ${JSON.stringify(answer.slice(0, 60))} (${predictedPerSecond ?? "?"} tok/s); continuing on the CPU like the app does`);
         await stopChild(chatServer);
         chatServer = startChat(["-ngl", "0", "--device", "none"]);
         await waitForHealth(chatPort, chatServer, "chat (CPU)");
-        const cpuAnswer = await gpuCheck(chatPort, key);
+        const { answer: cpuAnswer } = await gpuCheck(chatPort, key);
         if (!answerLooksRight(cpuAnswer)) throw new Error(`CPU answer also looked wrong: ${JSON.stringify(cpuAnswer)}`);
       }
     }
@@ -375,7 +381,7 @@ async function smoke({ runEval }) {
     };
     const reply = await (await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body) })).json();
     const text = reply.choices?.[0]?.message?.content ?? "";
-    if (text.trim().length < 20 || /<think>/i.test(text)) throw new Error(`unexpected reply: ${JSON.stringify(reply).slice(0, 400)}`);
+    if (text.trim().length < 20 || /<think>|<\|thought\|>/i.test(text)) throw new Error(`unexpected reply: ${JSON.stringify(reply).slice(0, 400)}`);
     notice("chat reply", `${text.trim().slice(0, 600)}\ntimings ${JSON.stringify(reply.timings)}`);
 
     const streamed = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({ ...body, stream: true }) });

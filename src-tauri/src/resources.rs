@@ -23,18 +23,21 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::{header, Client, StatusCode, Url};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sysinfo::Disks;
 use tauri::{AppHandle, Emitter, Runtime};
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+pub(crate) use crate::download::replace_file;
 use crate::{
+    download::{
+        cancellable_sleep, download_part_attempt, hash_file_sync as hash_file, hex,
+        normalize_sha256, DownloadFailure, ResumableDownloadSpec,
+    },
     errors::{AppError, AppResult},
     types::{
         FirstRunPreparationResponse, FirstRunPreparationStatus, ResourceItemStatus,
@@ -48,7 +51,6 @@ const RESOURCES_DIR_OVERRIDE_ENV: &str = "GLEE_RESOURCES_DIR";
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 const INSTALLED_RECORD_FILE: &str = "installed.json";
 const PROGRESS_EVENT: &str = "provisioning-progress";
-const PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(200);
 const DISK_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// Consecutive failed attempts per URL before moving to the next source. An
 /// attempt that made progress resets the counter, so slow but working
@@ -1019,7 +1021,7 @@ impl Resources {
                     }
                     retry_count += 1;
                     let delay = Duration::from_millis(750 * (1_u64 << stalled_attempts.min(4)));
-                    cancellable_sleep(&job.job, delay).await?;
+                    cancellable_sleep(&job.job.cancelled, delay).await?;
                 }
                 Err(failure) => return Err(failure),
             }
@@ -1121,28 +1123,6 @@ fn candidate_urls(mirrors: &[String], source: &DownloadSource) -> Vec<Url> {
 // HTTP download
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct DownloadFailure {
-    message: String,
-    retryable: bool,
-}
-
-impl DownloadFailure {
-    fn fatal(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            retryable: false,
-        }
-    }
-
-    fn retry(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            retryable: true,
-        }
-    }
-}
-
 pub(crate) fn safe_download_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
@@ -1239,121 +1219,20 @@ async fn download_attempt(
     retry_count: u32,
 ) -> Result<String, DownloadFailure> {
     let expected_size = source.size_bytes;
-    let mut offset = tokio::fs::metadata(part)
-        .await
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    if offset > expected_size {
-        let _ = tokio::fs::remove_file(part).await;
-        offset = 0;
-    }
-    if offset == expected_size {
-        // A previous attempt finished the transfer but was interrupted before
-        // the rename. Hash what is there.
-        return hash_file_async(part.to_path_buf())
-            .await
-            .map_err(|error| DownloadFailure::retry(error.to_string()));
-    }
-
-    let mut request = client.get(url.clone());
-    if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
-    }
-    let mut response = request.send().await.map_err(classify_request_error)?;
-    let status = response.status();
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        let _ = tokio::fs::remove_file(part).await;
-        return Err(DownloadFailure::retry("server rejected the resume range"));
-    }
-    if !status.is_success() {
-        let message = format!("server returned HTTP {}", status.as_u16());
-        return Err(if is_retryable_status(status) {
-            DownloadFailure::retry(message)
-        } else {
-            DownloadFailure::fatal(message)
-        });
-    }
-    let resumed = offset > 0 && status == StatusCode::PARTIAL_CONTENT;
-    if resumed && !valid_content_range(response.headers(), offset, expected_size) {
-        let _ = tokio::fs::remove_file(part).await;
-        return Err(DownloadFailure::retry(
-            "server returned an invalid Content-Range",
-        ));
-    }
-    if !resumed {
-        offset = 0; // Range was ignored; this body is the whole file.
-    }
-    if let Some(length) = response.content_length() {
-        if length != expected_size - offset {
-            return Err(DownloadFailure::fatal(format!(
-                "server reported {length} bytes but {} were expected",
-                expected_size - offset
-            )));
-        }
-    }
-
-    let mut hasher = Sha256::new();
-    if resumed {
-        let existing = part.to_path_buf();
-        hasher = tauri::async_runtime::spawn_blocking(move || -> io::Result<Sha256> {
-            let mut hasher = Sha256::new();
-            let mut file = File::open(existing)?;
-            let mut buffer = vec![0_u8; 1024 * 1024];
-            loop {
-                let read = file.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
+    download_part_attempt(
+        ResumableDownloadSpec {
+            client,
+            url,
+            part,
+            expected_size,
+            cancel: &job.job.cancelled,
+            early_eof_message: None,
+        },
+        |received, is_resume_start| {
+            if is_resume_start {
+                // Show the bytes kept from before right away, so a resumed download
+                // continues from where it stopped instead of appearing to start over.
             }
-            Ok(hasher)
-        })
-        .await
-        .map_err(|error| DownloadFailure::retry(error.to_string()))?
-        .map_err(|error| DownloadFailure::retry(error.to_string()))?;
-    }
-
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create(true).write(true);
-    if resumed {
-        options.append(true);
-    } else {
-        options.truncate(true);
-    }
-    let mut file = options
-        .open(part)
-        .await
-        .map_err(|error| DownloadFailure::fatal(error.to_string()))?;
-    let mut received = offset;
-    if resumed {
-        // Show the bytes kept from before right away, so a resumed download
-        // continues from where it stopped instead of appearing to start over.
-        let mut event = job.event(ProvisioningPhase::Downloading);
-        event.current_file = Some(label.to_string());
-        event.file_bytes = offset;
-        event.file_total_bytes = Some(expected_size);
-        event.aggregate_bytes = job.completed_bytes.saturating_add(offset);
-        event.retry_count = retry_count;
-        job.emit(event);
-    }
-    let mut last_emit = Instant::now() - PROGRESS_EVENT_INTERVAL;
-    while let Some(chunk) = response.chunk().await.map_err(classify_request_error)? {
-        if job.job.cancelled.load(Ordering::Acquire) {
-            let _ = file.flush().await;
-            return Err(DownloadFailure::fatal("cancelled"));
-        }
-        received = received.saturating_add(chunk.len() as u64);
-        if received > expected_size {
-            drop(file);
-            let _ = tokio::fs::remove_file(part).await;
-            return Err(DownloadFailure::fatal("download was larger than expected"));
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| DownloadFailure::fatal(error.to_string()))?;
-        if last_emit.elapsed() >= PROGRESS_EVENT_INTERVAL || received == expected_size {
-            last_emit = Instant::now();
             let mut event = job.event(ProvisioningPhase::Downloading);
             event.current_file = Some(label.to_string());
             event.file_bytes = received;
@@ -1361,77 +1240,21 @@ async fn download_attempt(
             event.aggregate_bytes = job.completed_bytes.saturating_add(received);
             event.retry_count = retry_count;
             job.emit(event);
+        },
+    )
+    .await
+    .map_err(|failure| {
+        if failure.message == "the connection closed early" {
+            let received = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+            DownloadFailure::retry(format!(
+                "connection closed after {} of {}",
+                format_bytes(received),
+                format_bytes(expected_size)
+            ))
+        } else {
+            failure
         }
-    }
-    file.flush()
-        .await
-        .map_err(|error| DownloadFailure::retry(error.to_string()))?;
-    file.sync_all()
-        .await
-        .map_err(|error| DownloadFailure::retry(error.to_string()))?;
-    if received != expected_size {
-        return Err(DownloadFailure::retry(format!(
-            "connection closed after {} of {}",
-            format_bytes(received),
-            format_bytes(expected_size)
-        )));
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-fn classify_request_error(error: reqwest::Error) -> DownloadFailure {
-    // A connection that drops mid-transfer surfaces as a body or decode error;
-    // both are resumable.
-    let retryable = error.is_timeout()
-        || error.is_connect()
-        || error.is_body()
-        || error.is_decode()
-        || error.is_request();
-    let message = if error.is_connect() {
-        "could not connect".to_string()
-    } else if error.is_timeout() {
-        "the connection timed out".to_string()
-    } else {
-        error.to_string()
-    };
-    DownloadFailure { message, retryable }
-}
-
-fn is_retryable_status(status: StatusCode) -> bool {
-    status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
-}
-
-fn valid_content_range(headers: &header::HeaderMap, offset: u64, expected_size: u64) -> bool {
-    let Some(value) = headers
-        .get(header::CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some(rest) = value.strip_prefix("bytes ") else {
-        return false;
-    };
-    let Some((range, total)) = rest.split_once('/') else {
-        return false;
-    };
-    let Some((start, _end)) = range.split_once('-') else {
-        return false;
-    };
-    start.trim().parse::<u64>().ok() == Some(offset)
-        && (total.trim() == "*" || total.trim().parse::<u64>().ok() == Some(expected_size))
-}
-
-async fn cancellable_sleep(job: &ActiveJob, delay: Duration) -> Result<(), DownloadFailure> {
-    let deadline = Instant::now() + delay;
-    while Instant::now() < deadline {
-        if job.cancelled.load(Ordering::Acquire) {
-            return Err(DownloadFailure::fatal("cancelled"));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1787,37 +1610,6 @@ fn validate_relative_path(value: &str) -> AppResult<PathBuf> {
     Ok(path)
 }
 
-fn normalize_sha256(value: &str) -> AppResult<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized.len() != 64
-        || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || normalized.bytes().all(|byte| byte == b'0')
-    {
-        return Err(AppError::Validation(
-            "SHA-256 must be a pinned 64-character hex string".to_string(),
-        ));
-    }
-    Ok(normalized)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-pub fn hash_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
 async fn hash_file_async(path: PathBuf) -> AppResult<String> {
     tauri::async_runtime::spawn_blocking(move || hash_file(&path))
         .await
@@ -1840,33 +1632,6 @@ fn relative_to(root: &Path, path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy().to_string())
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// Atomically replaces `destination` with `source` (same volume).
-pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(_) if destination.exists() => {
-            // Windows refuses to rename over an existing file; move the old
-            // file aside first so a rename failure restores the prior state.
-            let backup = destination.with_file_name(format!(
-                ".{}.bak-{}",
-                destination
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("file"),
-                Uuid::new_v4()
-            ));
-            fs::rename(destination, &backup)?;
-            if let Err(error) = fs::rename(source, destination) {
-                let _ = fs::rename(&backup, destination);
-                return Err(error);
-            }
-            let _ = fs::remove_file(&backup);
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn available_space_for(path: &Path) -> Option<u64> {
@@ -1899,6 +1664,7 @@ pub fn format_bytes(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,

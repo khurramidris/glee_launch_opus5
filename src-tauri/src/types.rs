@@ -576,6 +576,10 @@ pub struct RuntimeSelectionInfo {
     #[serde(default)]
     pub detected_gpus: Vec<DetectedGpuDevice>,
     pub backend_log_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

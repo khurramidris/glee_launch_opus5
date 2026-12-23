@@ -46,7 +46,7 @@ describe("llama runtime adapter", () => {
 
   it("maps sampling controls into a llama chat request", () => {
     const request = toLlamaChatRequest({
-      model: "Ternary Bonsai 2 4B",
+      model: "Gemma 4 E2B",
       compiledPrompt,
       sampling: {
         temperature: 0.85,
@@ -59,7 +59,7 @@ describe("llama runtime adapter", () => {
     });
 
     expect(request).toMatchObject({
-      model: "Ternary Bonsai 2 4B",
+      model: "Gemma 4 E2B",
       stream: true,
       chat_template_kwargs: {
         enable_thinking: false,
@@ -85,8 +85,8 @@ describe("llama runtime adapter", () => {
       chat_template_kwargs: {
         enable_thinking: false,
       },
-      temperature: 0.7,
-      top_p: 0.8,
+      temperature: 1.0,
+      top_p: 0.95,
       max_tokens: 512,
       repeat_penalty: 1.0,
     });

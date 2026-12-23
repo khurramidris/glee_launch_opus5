@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   createDatabaseBackup,
@@ -13,7 +14,7 @@ import { useAppStore, useDiagnosticsStore } from "../../stores";
 import { normalizeError } from "../app/app-domain";
 
 export function useDiagnostics() {
-  const { setNotice } = useAppStore();
+  const setNotice = useAppStore((state) => state.setNotice);
   const {
     snapshot,
     loadingDiagnostics,
@@ -27,7 +28,22 @@ export function useDiagnostics() {
     setCreatingDatabaseBackup,
     setRestoringDatabase,
     setDatabaseBackups,
-  } = useDiagnosticsStore();
+  } = useDiagnosticsStore(
+    useShallow((state) => ({
+      snapshot: state.snapshot,
+      loadingDiagnostics: state.loadingDiagnostics,
+      exportingDiagnostics: state.exportingDiagnostics,
+      creatingDatabaseBackup: state.creatingDatabaseBackup,
+      restoringDatabase: state.restoringDatabase,
+      databaseBackups: state.databaseBackups,
+      setSnapshot: state.setSnapshot,
+      setLoadingDiagnostics: state.setLoadingDiagnostics,
+      setExportingDiagnostics: state.setExportingDiagnostics,
+      setCreatingDatabaseBackup: state.setCreatingDatabaseBackup,
+      setRestoringDatabase: state.setRestoringDatabase,
+      setDatabaseBackups: state.setDatabaseBackups,
+    })),
+  );
 
   const refreshDiagnostics = useCallback(async () => {
     setLoadingDiagnostics(true);

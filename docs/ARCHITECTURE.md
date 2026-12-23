@@ -2,7 +2,7 @@
 
 Glee is a [Tauri 2](https://tauri.app) desktop app. React draws the interface,
 Rust owns everything that touches the disk or other processes, and two local
-[llama.cpp](https://github.com/PrismML-Eng/llama.cpp) servers run the AI.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) servers run the AI.
 
 ```text
 React UI ── Tauri commands ──> Rust backend ──> SQLite (+ sqlite-vec)
@@ -17,7 +17,7 @@ React UI ── Tauri commands ──> Rust backend ──> SQLite (+ sqlite-vec
 The installer contains only the app. `src-tauri/resources/manifest.json` is
 compiled into the binary and pins every AI file with a size and SHA-256 hash:
 
-- the chat model (Ternary Bonsai 2 4B, PQ2_0 GGUF, PrismML's packing with fast CPU, Metal, and Vulkan kernels),
+- the chat model (Gemma 4 E2B, QAT UD-Q4_K_XL GGUF),
 - the embedding model (BGE Small EN v1.5),
 - one llama.cpp archive per platform (Windows CPU and Vulkan, macOS Apple
   Silicon (Metal) and Intel, Linux CPU for development).

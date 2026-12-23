@@ -27,10 +27,11 @@ import {
   renameChat,
 } from "./api/tauri";
 import gleeWordmark from "./assets/brand/glee-wordmark-approved-512w.png";
+import { useShallow } from "zustand/react/shallow";
 import {
-  chatParticipantIds as chatParticipantIdsCore,
-  dedupeIds as dedupeIdsCore,
-  isGroupChatMode as isGroupChatModeCore,
+  chatParticipantIds,
+  dedupeIds,
+  isGroupChatMode,
 } from "./lib/chat-domain";
 import { dismissBootOverlay } from "./lib/boot-overlay";
 import { useBootstrap } from "./features/bootstrap/use-bootstrap";
@@ -69,7 +70,20 @@ import {
   buildRuntimeRecoveryMessage,
   summarizeDiagnostics,
 } from "./features/diagnostics/diagnostics-domain";
-import { emptyMemory, normalizeError, sortChatsByRecent } from "./features/app/app-domain";
+import {
+  type CommandAction,
+  displayDate,
+  displayTime,
+  emptyMemory,
+  fileBaseName,
+  formatBytes,
+  normalizeError,
+  resolveChatCompletionsUrl,
+  runtimeStatusText,
+  snippetPreview,
+  sortChatsByRecent,
+  textOr,
+} from "./features/app/app-domain";
 import { MemoryManager } from "./features/memory/memory-manager";
 import { useMemoryItems } from "./features/memory/use-memory-items";
 import { PersonaManager } from "./features/personas/persona-manager";
@@ -123,45 +137,6 @@ const DiagnosticsWorkspace = lazy(() =>
   })),
 );
 
-function dedupeIds(ids: string[]): string[] {
-  return dedupeIdsCore(ids);
-}
-
-function resolveChatCompletionsUrl(endpoint: string): string {
-  const safeEndpoint = endpoint.trim() || FALLBACK_RUNTIME_STATE.endpoint;
-  const normalized = safeEndpoint.replace(/\/+$/, "");
-  if (normalized.endsWith("/v1/chat/completions")) {
-    return normalized;
-  }
-  if (normalized.endsWith("/v1")) {
-    return `${normalized}/chat/completions`;
-  }
-  return `${normalized}/v1/chat/completions`;
-}
-
-function chatParticipantIds(chat: ChatSummary | null, override?: string[]): string[] {
-  return chatParticipantIdsCore(chat, override);
-}
-
-function isGroupChatMode(chat: ChatSummary | null, participantIds: string[]): boolean {
-  return isGroupChatModeCore(chat, participantIds);
-}
-
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) {
-    return "0 B";
-  }
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let size = value;
-  let unitIndex = 0;
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex += 1;
-  }
-  const precision = unitIndex === 0 || size >= 10 ? 0 : 1;
-  return `${size.toFixed(precision)} ${units[unitIndex]}`;
-}
-
 function modelDownloadProgressText(progress: ModelDownloadProgress): string {
   const attempt =
     progress.maxAttempts > 1
@@ -184,33 +159,6 @@ function normalizeDraftList(value: string): string {
     .map((item) => item.trim())
     .filter(Boolean)
     .join(", ");
-}
-
-function displayTime(iso: string): string {
-  if (!iso) {
-    return "";
-  }
-  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function displayDate(iso: string): string {
-  if (!iso) {
-    return "Unknown";
-  }
-  return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
-}
-
-function runtimeStatusText(runtime: RuntimeState): string {
-  if (runtime.status === "running") {
-    return "Running";
-  }
-  if (runtime.status === "starting") {
-    return "Starting";
-  }
-  if (runtime.status === "error") {
-    return "Error";
-  }
-  return "Stopped";
 }
 
 function HubRuntimeStatus({
@@ -265,32 +213,12 @@ function runtimeHardwareText(runtime: RuntimeState): string {
   return "Automatic";
 }
 
-interface CommandAction {
-  id: string;
-  label: string;
-  hint: string;
-  run: () => void | Promise<void>;
-}
-
 interface ContextDraft {
   scope: "global" | "character";
   title: string;
   keywords: string;
   content: string;
   enabled: boolean;
-}
-
-function textOr(value: string | undefined, fallback: string): string {
-  const trimmed = (value ?? "").trim();
-  return trimmed.length > 0 ? trimmed : fallback;
-}
-
-function snippetPreview(content: string, maxLength = 220): string {
-  const normalized = content.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxLength) {
-    return normalized;
-  }
-  return `${normalized.slice(0, maxLength - 3)}...`;
 }
 
 function createEmptyContextDraft(): ContextDraft {
@@ -320,10 +248,6 @@ function initialsForName(name?: string): string {
     return "U";
   }
   return parts.map((part) => part[0]?.toUpperCase() ?? "").join("");
-}
-
-function fileBaseName(path?: string): string {
-  return path?.split(/[/\\]/).pop() || "";
 }
 
 function CharacterCardPortrait({
@@ -489,7 +413,19 @@ export default function App() {
     setCommandPaletteOpen,
     setCommandFilter,
     setDetailTab,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((state) => ({
+      booting: state.booting,
+      notice: state.notice,
+      commandPaletteOpen: state.commandPaletteOpen,
+      commandFilter: state.commandFilter,
+      detailTab: state.detailTab,
+      setNotice: state.setNotice,
+      setCommandPaletteOpen: state.setCommandPaletteOpen,
+      setCommandFilter: state.setCommandFilter,
+      setDetailTab: state.setDetailTab,
+    })),
+  );
   const {
     models,
     runtime,
@@ -498,7 +434,17 @@ export default function App() {
     modelDownloadProgress,
     startingRuntime,
     stoppingRuntime,
-  } = useModelStore();
+  } = useModelStore(
+    useShallow((state) => ({
+      models: state.models,
+      runtime: state.runtime,
+      importingModel: state.importingModel,
+      downloadingModel: state.downloadingModel,
+      modelDownloadProgress: state.modelDownloadProgress,
+      startingRuntime: state.startingRuntime,
+      stoppingRuntime: state.stoppingRuntime,
+    })),
+  );
   const {
     characters,
     editingCharacterId,
@@ -513,7 +459,23 @@ export default function App() {
     startCreate: startCreateCharacter,
     startEdit: startEditCharacter,
     cancelEditor: cancelCharacterEditor,
-  } = useCharacterStore();
+  } = useCharacterStore(
+    useShallow((state) => ({
+      characters: state.characters,
+      editingCharacterId: state.editingCharacterId,
+      searchInput: state.searchInput,
+      editorMode: state.editorMode,
+      draft: state.draft,
+      savingCharacter: state.savingCharacter,
+      importingCard: state.importingCard,
+      setActiveCharacterId: state.setActiveCharacterId,
+      setSearchInput: state.setSearchInput,
+      setDraft: state.setDraft,
+      startCreate: state.startCreate,
+      startEdit: state.startEdit,
+      cancelEditor: state.cancelEditor,
+    })),
+  );
   const {
     chats,
     activeChatId,
@@ -539,7 +501,34 @@ export default function App() {
     setGroupTitle,
     setGroupSelection,
     setEditingMessageDraft,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((state) => ({
+      chats: state.chats,
+      activeChatId: state.activeChatId,
+      messagesByChat: state.messagesByChat,
+      participantsByChat: state.participantsByChat,
+      replyStateByChat: state.replyStateByChat,
+      streamingByChat: state.streamingByChat,
+      editingMessageId: state.editingMessageId,
+      editingMessageDraft: state.editingMessageDraft,
+      messageActionBusyId: state.messageActionBusyId,
+      savingMemory: state.savingMemory,
+      groupBuilderOpen: state.groupBuilderOpen,
+      groupTitle: state.groupTitle,
+      groupSelection: state.groupSelection,
+      creatingGroup: state.creatingGroup,
+      setChats: state.setChats,
+      setActiveChatId: state.setActiveChatId,
+      setMessagesByChat: state.setMessagesByChat,
+      setParticipantsByChat: state.setParticipantsByChat,
+      setMemoryByChat: state.setMemoryByChat,
+      setMessageActionBusyId: state.setMessageActionBusyId,
+      setGroupBuilderOpen: state.setGroupBuilderOpen,
+      setGroupTitle: state.setGroupTitle,
+      setGroupSelection: state.setGroupSelection,
+      setEditingMessageDraft: state.setEditingMessageDraft,
+    })),
+  );
   const {
     contextEntries,
     activeContextHits,
@@ -549,8 +538,21 @@ export default function App() {
     setActiveContextHits,
     setActiveMemoryHits,
     setContextDraft,
-  } = useContextStore();
-  const { hydrateRelationshipState } = useProfileStore();
+  } = useContextStore(
+    useShallow((state) => ({
+      contextEntries: state.contextEntries,
+      activeContextHits: state.activeContextHits,
+      activeMemoryHits: state.activeMemoryHits,
+      contextDraft: state.contextDraft,
+      savingContext: state.savingContext,
+      setActiveContextHits: state.setActiveContextHits,
+      setActiveMemoryHits: state.setActiveMemoryHits,
+      setContextDraft: state.setContextDraft,
+    })),
+  );
+  const hydrateRelationshipState = useProfileStore(
+    (state) => state.hydrateRelationshipState,
+  );
   const {
     generationPresets,
     activeGenerationPresetId,
@@ -560,7 +562,18 @@ export default function App() {
     deletingPresetKey,
     presetProfileByChat,
     setGenerationPresetDraft,
-  } = usePresetStore();
+  } = usePresetStore(
+    useShallow((state) => ({
+      generationPresets: state.generationPresets,
+      activeGenerationPresetId: state.activeGenerationPresetId,
+      generationEditorMode: state.generationEditorMode,
+      generationPresetDraft: state.generationPresetDraft,
+      savingGenerationPreset: state.savingGenerationPreset,
+      deletingPresetKey: state.deletingPresetKey,
+      presetProfileByChat: state.presetProfileByChat,
+      setGenerationPresetDraft: state.setGenerationPresetDraft,
+    })),
+  );
   const {
     personas,
     editingPersonaId,
@@ -3937,7 +3950,7 @@ export default function App() {
                   <>
                     <h4>Glee still needs to download its AI</h4>
                     <p className="settings-note">
-                      Glee downloads its AI model and engine once (about 1.3 GB) and then works without an internet connection. Connect to the internet and choose Download, or pick a model file you already have.
+                      Glee downloads its AI model and engine once (about 2.7 GB) and then works without an internet connection. Connect to the internet and choose Download, or pick a model file you already have.
                     </p>
                     {resourceSetup.running && (
                       <div role="status" aria-live="polite">
@@ -4176,7 +4189,7 @@ export default function App() {
                   </button>
                 </div>
                 <p className="settings-note">
-                  Glee is tuned for its built-in model, Ternary Bonsai 2 4B. Other <code>.gguf</code> models can be added, but they may reply differently and some chat templates do not work in group chats.
+                  Glee is tuned for its built-in model, Gemma 4 E2B. Other <code>.gguf</code> models can be added, but they may reply differently and some chat templates do not work in group chats.
                 </p>
               </section>
 
@@ -4358,7 +4371,7 @@ export default function App() {
                   </button>
                 </div>
                 <ul className="meta-list">
-                  <li><span>Endpoint</span><strong>{resolveChatCompletionsUrl(runtime.endpoint)}</strong></li>
+                  <li><span>Endpoint</span><strong>{resolveChatCompletionsUrl(runtime.endpoint, FALLBACK_RUNTIME_STATE.endpoint)}</strong></li>
                   <li><span>Runtime log</span><strong>{runtime.logFile ?? "Unavailable"}</strong></li>
                   <li><span>Safe context</span><strong>{SAFE_RUNTIME_CONTEXT_SIZE.toLocaleString()} tokens</strong></li>
                 </ul>

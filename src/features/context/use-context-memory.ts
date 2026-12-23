@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   createContextEntry,
   deleteContextEntry,
@@ -22,20 +23,39 @@ import {
 import { normalizeError } from "../app/app-domain";
 
 export function useContextMemory() {
-  const { setNotice } = useAppStore();
-  const { characters, activeCharacterId } = useCharacterStore();
+  const setNotice = useAppStore((state) => state.setNotice);
+  const { characters, activeCharacterId } = useCharacterStore(
+    useShallow((state) => ({
+      characters: state.characters,
+      activeCharacterId: state.activeCharacterId,
+    })),
+  );
   const {
     activeChatId,
     messagesByChat,
     setMemoryByChat,
     setSavingMemory,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((state) => ({
+      activeChatId: state.activeChatId,
+      messagesByChat: state.messagesByChat,
+      setMemoryByChat: state.setMemoryByChat,
+      setSavingMemory: state.setSavingMemory,
+    })),
+  );
   const {
     contextDraft,
     setContextEntries,
     setContextDraft,
     setSavingContext,
-  } = useContextStore();
+  } = useContextStore(
+    useShallow((state) => ({
+      contextDraft: state.contextDraft,
+      setContextEntries: state.setContextEntries,
+      setContextDraft: state.setContextDraft,
+      setSavingContext: state.setSavingContext,
+    })),
+  );
 
   const activeCharacter = useMemo(
     () => characters.find((character) => character.id === activeCharacterId),

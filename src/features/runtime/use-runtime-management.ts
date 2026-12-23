@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -66,14 +67,41 @@ export function useRuntimeManagement() {
     setModelDownloadProgress,
     setStartingRuntime,
     setStoppingRuntime,
-  } = useModelStore();
+  } = useModelStore(
+    useShallow((state) => ({
+      models: state.models,
+      runtime: state.runtime,
+      importingModel: state.importingModel,
+      downloadingModel: state.downloadingModel,
+      startingRuntime: state.startingRuntime,
+      stoppingRuntime: state.stoppingRuntime,
+      setModels: state.setModels,
+      setRuntime: state.setRuntime,
+      setImportingModel: state.setImportingModel,
+      setDownloadingModel: state.setDownloadingModel,
+      setModelDownloadProgress: state.setModelDownloadProgress,
+      setStartingRuntime: state.setStartingRuntime,
+      setStoppingRuntime: state.setStoppingRuntime,
+    })),
+  );
   const {
     runtimeSettings,
     setRuntimeSettings: setRuntimeSettingsLocal,
     hydrateFromLaunchSettings,
-  } = useRuntimeSettingsStore();
-  const { setNotice, setDetailTab } = useAppStore();
-  const { setSnapshot } = useDiagnosticsStore();
+  } = useRuntimeSettingsStore(
+    useShallow((state) => ({
+      runtimeSettings: state.runtimeSettings,
+      setRuntimeSettings: state.setRuntimeSettings,
+      hydrateFromLaunchSettings: state.hydrateFromLaunchSettings,
+    })),
+  );
+  const { setNotice, setDetailTab } = useAppStore(
+    useShallow((state) => ({
+      setNotice: state.setNotice,
+      setDetailTab: state.setDetailTab,
+    })),
+  );
+  const setSnapshot = useDiagnosticsStore((state) => state.setSnapshot);
   const lastRuntimeStatusRef = useRef(runtime.status);
   const lastRuntimeErrorRef = useRef(runtime.error);
   const autoStartAttemptedModelIdRef = useRef<string | null>(null);

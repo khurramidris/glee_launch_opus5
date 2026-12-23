@@ -2,13 +2,18 @@ import { describe, expect, it } from "vitest";
 import type { Character, ChatRelationshipState, UserProfile } from "../../types";
 import {
   buildCharacterRetrievalHints,
+  displayDate,
+  displayTime,
   emptyMemory,
+  fileBaseName,
+  formatBytes,
   normalizeError,
   normalizePresetId,
   parseBoundedNumber,
   parseOptionalPositiveInt,
   resolveActivePresetId,
   resolveChatCompletionsUrl,
+  runtimeStatusText,
   snippetPreview,
   textOr,
 } from "./app-domain";
@@ -105,5 +110,21 @@ describe("app-domain", () => {
   it("normalizes unknown errors", () => {
     expect(normalizeError(new Error("boom"))).toBe("boom");
     expect(normalizeError("boom")).toBe("boom");
+  });
+
+  it("formats bytes, timestamps, runtime statuses, and file basenames", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(20 * 1024 * 1024)).toBe("20 MB");
+    expect(displayTime("")).toBe("");
+    expect(displayTime("2026-01-01T12:30:00.000Z").length).toBeGreaterThan(0);
+    expect(displayDate("")).toBe("Unknown");
+    expect(displayDate("2026-01-01T12:30:00.000Z")).toContain("2026");
+    expect(runtimeStatusText({ status: "running", endpoint: "" })).toBe("Running");
+    expect(runtimeStatusText({ status: "starting", endpoint: "" })).toBe("Starting");
+    expect(runtimeStatusText({ status: "error", endpoint: "" })).toBe("Error");
+    expect(runtimeStatusText({ status: "stopped", endpoint: "" })).toBe("Stopped");
+    expect(fileBaseName("C:\\Users\\test\\portrait.png")).toBe("portrait.png");
+    expect(fileBaseName("/tmp/model.gguf")).toBe("model.gguf");
   });
 });

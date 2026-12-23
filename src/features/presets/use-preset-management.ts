@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   createGenerationPreset,
   deleteGenerationPreset,
@@ -23,8 +24,8 @@ import {
 } from "../app/app-domain";
 
 export function usePresetManagement() {
-  const { setNotice } = useAppStore();
-  const { activeChatId } = useChatStore();
+  const setNotice = useAppStore((state) => state.setNotice);
+  const activeChatId = useChatStore((state) => state.activeChatId);
   const {
     generationPresets,
     presetProfileByChat,
@@ -39,7 +40,23 @@ export function usePresetManagement() {
     setDeletingPresetKey,
     startCreateGeneration,
     startEditGeneration,
-  } = usePresetStore();
+  } = usePresetStore(
+    useShallow((state) => ({
+      generationPresets: state.generationPresets,
+      presetProfileByChat: state.presetProfileByChat,
+      activeGenerationPresetId: state.activeGenerationPresetId,
+      generationEditorMode: state.generationEditorMode,
+      editingGenerationPresetId: state.editingGenerationPresetId,
+      generationPresetDraft: state.generationPresetDraft,
+      setGenerationPresets: state.setGenerationPresets,
+      setPresetProfileByChat: state.setPresetProfileByChat,
+      setActiveGenerationPresetId: state.setActiveGenerationPresetId,
+      setSavingGenerationPreset: state.setSavingGenerationPreset,
+      setDeletingPresetKey: state.setDeletingPresetKey,
+      startCreateGeneration: state.startCreateGeneration,
+      startEditGeneration: state.startEditGeneration,
+    })),
+  );
 
   const presetProfileByChatRef = useRef(presetProfileByChat);
   const generationPresetsRef = useRef(generationPresets);

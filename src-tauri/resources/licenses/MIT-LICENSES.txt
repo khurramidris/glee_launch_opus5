@@ -1,7 +1,7 @@
 The following MIT-licensed components are distributed with Glee.
 
 -------------------------------------------------------------------------------
-llama.cpp (PrismML fork, prism-b10777-e3de715)
+llama.cpp (v1.1.1 / b12977)
 Copyright (c) 2023-2026 The ggml authors
 -------------------------------------------------------------------------------
 

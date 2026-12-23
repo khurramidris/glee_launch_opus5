@@ -8,6 +8,7 @@ import {
   formatRuntimePerformanceMode,
   formatHealthStatus,
   formatIndexingStatus,
+  formatTurnTelemetrySummary,
   highestPriorityHealthCheck,
   summarizeRuntimePerformanceSettings,
   summarizeDiagnostics,
@@ -137,7 +138,7 @@ describe("diagnostics-domain", () => {
         },
       },
       snapshot,
-      "Ternary Bonsai 2 4B",
+      "Gemma 4 E2B",
     );
 
     expect(summary).toContain("CPU execution");
@@ -214,5 +215,29 @@ describe("diagnostics-domain", () => {
     expect(summary).toContain("<USER_HOME>/Models/model.gguf");
     expect(summary).toContain("<USER_HOME>/data");
     expect(summary).toContain("<USER_HOME>/AppData/Local/glee/llama-server.exe");
+  });
+
+  it("formats live turn telemetry with decode speed, TTFT, and prefix cache hit rate", () => {
+    const summary = formatTurnTelemetrySummary({
+      chatId: "c1",
+      recordedAt: "2026-01-01T00:00:00.000Z",
+      model: "Gemma 4 E2B",
+      ttftMs: 420,
+      totalMs: 1420,
+      promptTokens: 30,
+      cacheTokens: 270,
+      cacheHitRatio: 0.9,
+      predictedTokens: 20,
+      tokensPerSecond: 21.45,
+      promptPerSecond: 142.3,
+      repairCount: 0,
+    });
+
+    expect(summary).toEqual({
+      decodeSpeed: "21.4 tok/s",
+      ttft: "420 ms",
+      prefixCache: "270 / 300 (90%)",
+      promptSpeed: "142.3 tok/s",
+    });
   });
 });

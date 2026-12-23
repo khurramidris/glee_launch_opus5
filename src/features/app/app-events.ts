@@ -1,7 +1,7 @@
 import type { ExtensionRegistry } from "../../extensions";
 import type { ChatView } from "../../extensions";
 import { characterStore, chatStore, modelStore, presetStore } from "../../stores";
-import type { ChatSummary } from "../../types";
+import type { ChatMessage, ChatSummary } from "../../types";
 
 function chatView(chat: ChatSummary, participantIds: readonly string[]): ChatView {
   return {
@@ -18,17 +18,23 @@ function chatView(chat: ChatSummary, participantIds: readonly string[]): ChatVie
  * needs to know extensions exist. Returns a function that stops listening.
  */
 export function connectAppEvents(registry: ExtensionRegistry): () => void {
-  let previousChatId = chatStore.getState().activeChatId;
+  const initialChatState = chatStore.getState();
+  let previousChatId = initialChatState.activeChatId;
+  let previousMessagesByChat = initialChatState.messagesByChat;
+  let previousMessageLists = new Map<string, ChatMessage[]>(
+    Object.entries(previousMessagesByChat),
+  );
   let previousMessageIdsByChat = new Map<string, string[]>(
-    Object.entries(chatStore.getState().messagesByChat).map(([id, list]) => [
+    Object.entries(previousMessagesByChat).map(([id, list]) => [
       id,
       list.map((message) => message.id),
     ]),
   );
   let previousRuntimeStatus = modelStore.getState().runtime.status;
   let previousCharacterId = characterStore.getState().activeCharacterId;
+  let previousPresetProfileByChat = presetStore.getState().presetProfileByChat;
   const previousPersonaByChat = new Map<string, string | null>(
-    Object.entries(presetStore.getState().presetProfileByChat).map(([chatId, profile]) => [
+    Object.entries(previousPresetProfileByChat).map(([chatId, profile]) => [
       chatId,
       profile?.personaPresetId ?? null,
     ]),
@@ -55,8 +61,21 @@ export function connectAppEvents(registry: ExtensionRegistry): () => void {
         void registry.chatOpened(opened);
       }
     }
+    if (state.messagesByChat === previousMessagesByChat) {
+      return;
+    }
+    previousMessagesByChat = state.messagesByChat;
+    const nextMessageLists = new Map<string, ChatMessage[]>();
     const nextMessageIdsByChat = new Map<string, string[]>();
     for (const [chatId, messages] of Object.entries(state.messagesByChat)) {
+      nextMessageLists.set(chatId, messages);
+      if (previousMessageLists.get(chatId) === messages) {
+        const cachedIds = previousMessageIdsByChat.get(chatId);
+        if (cachedIds) {
+          nextMessageIdsByChat.set(chatId, cachedIds);
+        }
+        continue;
+      }
       const nextIds = messages.map((message) => message.id);
       nextMessageIdsByChat.set(chatId, nextIds);
       const prevIds = previousMessageIdsByChat.get(chatId);
@@ -90,6 +109,7 @@ export function connectAppEvents(registry: ExtensionRegistry): () => void {
         }
       }
     }
+    previousMessageLists = nextMessageLists;
     previousMessageIdsByChat = nextMessageIdsByChat;
   });
 
@@ -108,6 +128,10 @@ export function connectAppEvents(registry: ExtensionRegistry): () => void {
   });
 
   const stopPersona = presetStore.subscribe((state) => {
+    if (state.presetProfileByChat === previousPresetProfileByChat) {
+      return;
+    }
+    previousPresetProfileByChat = state.presetProfileByChat;
     for (const [chatId, profile] of Object.entries(state.presetProfileByChat)) {
       const nextPersonaId = profile?.personaPresetId ?? null;
       const hadEntry = previousPersonaByChat.has(chatId);
